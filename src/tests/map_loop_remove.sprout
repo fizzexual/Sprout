@@ -1,0 +1,45 @@
+~ A loop over a map whose body removes keys from that same map. The loop stops where the map now
+~ ends: it never hands out a key that was taken out. (It used to read key texts that `remove` had
+~ already freed, so what it printed depended on what happened to lie in that memory.)
+~ A guarded script: prints "FAIL ..." on a wrong result. The work is in a task, so the compiler's
+~ own check runs the compiled loop too.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+task remove_while_looping():
+    make m = {a: 1, b: 2, c: 3, d: 4}
+    make seen = []
+    for each k in m:
+        add(seen, k)
+        remove(m, k)
+    make m2 = {a: 1, b: 2, c: 3, d: 4, e: 5}
+    make seen2 = []
+    for each k, v in m2:
+        add(seen2, k + v)
+        remove(m2, "e")
+        remove(m2, "d")
+    make m3 = {x: 1, y: 2, z: 3}
+    make got = [k for each k in m3 when remove(m3, "z") == 3 or yes]
+    make big = {}
+    for each i in range(20):
+        set big["key" + i] = i
+    make seen4 = 0
+    for each k in big:
+        set seen4 += 1
+        remove(big, "key" + (19 - seen4))
+        remove(big, k)
+    give [seen, keys(m), seen2, keys(m2), got, keys(m3), seen4 < 20, length(big) < 20]
+check("removing keys inside the loop", remove_while_looping(), [["a", "c"], ["b", "d"], ["a1", "b2", "c3"], ["a", "b", "c"], ["x", "y"], ["x", "y"], yes, yes])
+
+task grow_while_looping():
+    make m = {a: 1, b: 2}
+    make seen = []
+    for each k in m:
+        add(seen, k)
+        set m[k + k] = 0
+    give [seen, keys(m)]
+check("keys added inside the loop are not visited", grow_while_looping(), [["a", "b"], ["a", "b", "aa", "bb"]])
+
+show "ok: removing from a map while looping over it"

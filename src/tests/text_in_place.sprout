@@ -1,0 +1,122 @@
+~ Text is made in place: `a + b`, the pieces of split(), single characters. These are the rules
+~ those paths must keep. A guarded script: prints "FAIL ..." on a wrong result. The work is inside
+~ tasks, so the compiler's own check (compiled against interpreted) runs every line both ways.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+type Tag:
+    make name
+    task text(self):
+        give "<" + self.name + ">"
+
+~ ---------- joining with + ----------
+task joins():
+    make a = "left"
+    make b = a + "-right"
+    make empty = ""
+    give [a, b, empty + empty, empty + a, a + empty, "é" + "ñ" + "!", "a" + 1, 2.5 + "b", "n:" + nothing, "ok:" + yes, "x" + [1, "y"], "t" + Tag("p"), Tag("q") + "t", 1 + 2]
+check("joins", joins(), ["left", "left-right", "", "left", "left", "éñ!", "a1", "2.5b", "n:nothing", "ok:yes", "x[1, y]", "t<p>", "<q>t", 3])
+
+task long_join(n):
+    make s = ""
+    make i = 0
+    repeat while i < n:
+        set s += "ab"
+        set s = s + "c"
+        set i += 1
+    give [length(s), s[0], s[-1], count(s, "abc")]
+check("a long text built piece by piece", long_join(4000), [12000, "a", "c", 4000])
+
+task join_keeps_both_sides():
+    make parts = []
+    make base = "base"
+    repeat 50 times:
+        add(parts, base + length(parts))
+    give [base, parts[0], parts[49], length(parts)]
+check("joining never changes its inputs", join_keeps_both_sides(), ["base", "base0", "base49", 50])
+
+~ ---------- split ----------
+task splits():
+    give [split("a b  c", " "), split("a,b,,c", ","), split("abc", ","), split("", ","), split(",a,", ","), split("a<>b<>c", "<>"), split("é ñ", " "), words("  two   words  "), lines("one\ntwo\n\nfour"), split("aXbXc", "X")[1]]
+check("split", splits(), [["a", "b", "", "c"], ["a", "b", "", "c"], ["abc"], [""], ["", "a", ""], ["a", "b", "c"], ["é", "ñ"], ["two", "words"], ["one", "two", "", "four"], "b"])
+
+task split_many(n):
+    make text = ""
+    repeat n times:
+        set text += "word "
+    make ws = split(text, " ")
+    make total = 0
+    for each w in ws:
+        set total += length(w)
+    give [length(ws), total, ws[0], ws[n - 1], ws[n]]
+check("many pieces", split_many(3000), [3001, 12000, "word", "word", ""])
+
+~ ---------- single characters ----------
+task characters():
+    make out = []
+    for each ch in "aé!":
+        add(out, ch)
+    for each i, ch in "xy":
+        add(out, ch + i)
+    add(out, "hello"[1])
+    add(out, "hello"[-1])
+    add(out, "é"[0])
+    add(out, [c + c for each c in "ab"])
+    add(out, char(65))
+    make seen = {}
+    for each ch in "abca":
+        set seen[ch] = (seen[ch] or else 0) + 1
+    add(out, seen["a"])
+    add(out, "a" == "hello"[4 - 4 + 0] or "h" == "hello"[0])
+    add(out, upper("hello"[0]) + lower("WORLD"[4]))
+    give out
+check("characters", characters(), ["a", "é", "!", "x0", "y1", "e", "o", "é", ["aa", "bb"], "A", 2, yes, "Hd"])
+
+task characters_stay_put(n):
+    make keep = []
+    for each ch in "abc":
+        add(keep, ch)
+    make junk = 0
+    repeat n times:
+        make t = "x" + junk
+        set junk += length(t)
+    give [keep, join(keep, ""), junk > 0]
+check("characters survive while much else is made and dropped", characters_stay_put(200000), [["a", "b", "c"], "abc", yes])
+
+~ ---------- builtins are found by number: many of them, each must still be itself ----------
+task many_builtins():
+    make xs = [3, 1, 2]
+    make m = {a: 1, b: 2}
+    give [length(xs), length("héllo"), length(m), first(xs), last(xs), sum(xs), sort([3, 1, 2]), reverse([1, 2, 3]), contains(xs, 2), contains("hello", "ell"), contains(m, "a"), keys(m), values(m), index_of([3, 1, 2], 2), unique([1, 1, 2]), slice([3, 1, 2], 1, 3), upper("a"), lower("B"), trim("  t  "), replace("a-b-a", "a", "c"), starts_with("hello", "he"), ends_with("hello", "lo"), join(["x", "y"], "+"), round(2.567, 2), floor(2.9), abs(-3), min(4, 2), max(4, 2), number("42"), "" + 7, range(3), kind_of(xs), kind_of("s"), kind_of(m), count("banana", "an"), title("the cat"), pad_start("7", 3, "0"), repeat_text_or("ab")]
+task repeat_text_or(s):
+    give s * 2
+check("many builtins", many_builtins(), [3, 5, 2, 3, 2, 6, [1, 2, 3], [3, 2, 1], yes, yes, yes, ["a", "b"], [1, 2], 2, [1, 2], [1, 2], "A", "b", "t", "c-b-c", yes, yes, "x+y", 2.57, 2, 3, 2, 4, 42, "7", [0, 1, 2], "list", "text", "map", 2, "The Cat", "007", "abab"])
+
+task shadowed(length, upper):
+    give [length + 1, upper, sum([length, 1])]
+check("an input named like a builtin is the input", shadowed(10, "u"), [11, "u", 11])
+
+task same_site_many_times():
+    make total = 0
+    for each w in ["a", "bb", "ccc", "dddd"]:
+        set total += length(w)
+        set total += length([w, w])
+    give total
+check("one call site, many calls", same_site_many_times(), 18)
+
+
+~ ---------- text that ends in the middle of a character (an incomplete UTF-8 sequence) ----------
+~ char(200) is the first byte of a two-byte character with nothing after it. Counting, indexing
+~ from the end and slicing must stop at the end of the text, not step over it.
+task broken_ends():
+    make out = []
+    for each code in [200, 224, 240, 255]:
+        make t = char(code)
+        make longer = "ab" + t
+        add(out, [length(t), length(longer), length(t[-1]), length(longer[-1]), length(longer[1:]), length(longer[:2]), length(t + t)])
+    give out
+check("text ending in half a character", broken_ends(), [[1, 3, 1, 1, 2, 2, 1], [1, 3, 1, 1, 2, 2, 1], [1, 3, 1, 1, 2, 2, 1], [1, 3, 1, 1, 2, 2, 2]])
+
+show "ok: text made in place"

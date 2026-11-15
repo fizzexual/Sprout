@@ -21,6 +21,34 @@ comparison and catching regressions**, not absolute scores.
 | `string_concat` | 30,000 `+=` appends | ~340 ms | ⚠️ **O(n²)** |
 | `loop` | 5,000,000 iterations | ~165 ms | **fast** *(v0.1.4: a make-free loop body skips its per-turn scope; was ~800 ms — ~5×)* |
 | `fib` | naive `fib(30)` (~2.7M calls) | ~1790 ms | per-call frame allocation dominates *(v0.1.4: ~1960 → ~1790, param names borrowed not copied)* |
+| `live_heap` | 200,000 records kept alive, then read | see below | a large **live** heap — what a parser or a document tree does |
+
+### Unreleased — speed stage 1 (Linux, gcc 12 `-O2`, CPU time and peak memory, before → after)
+
+The table above is the Windows `-O2` baseline and has not been re-measured. These rows were
+measured on one machine with the interpreter built from the commit before the change and
+from the change itself:
+
+| Benchmark | Before | After |
+| --- | --- | --- |
+| `fib` | 372 ms / 7 MB | 264 ms / 9 MB |
+| `loop` | 74 ms / 6 MB | 62 ms / 6 MB |
+| `list_build` | 36 ms / 29 MB | 23 ms / 10 MB |
+| `comprehension` | 225 ms / 658 MB | 96 ms / 186 MB |
+| `sort` | 5 ms / 9 MB | 5 ms / 6 MB |
+| `map_insert` | 4 ms / 7 MB | 5 ms / 6 MB |
+| `string_concat` | 43 ms / 7 MB | 34 ms / 7 MB |
+| `live_heap` | 7,740 ms / 306 MB | 208 ms / 187 MB |
+
+(Each cell is the best of 7 runs, the two builds run alternately; rows under about 10 ms are
+within the noise of process start-up.)
+
+What changed: the collection threshold follows the live heap; a collection walks the object
+list once instead of three times; a value is 16 bytes instead of 56; a scope keeps its first
+four variables inside itself and dead scopes are reused; text literals are shared instead of
+copied; a block that makes no variable gets no scope; name lookups check the first letter
+before `strcmp`. Details in `CHANGELOG.md` and `docs/gc-design.md`. `string_concat` is still
+O(n²) and `fib` still makes one scope per call — both remain open.
 
 **The v0.1.0 GC's cost.** Adding the garbage collector slowed the allocation- and
 call-heavy benchmarks (`fib` ~1.3 s → ~2.0 s, `loop` ~0.44 s → ~0.8 s, `list_build`

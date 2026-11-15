@@ -123,7 +123,7 @@ make age = number(ask("Your age? "))      ~ wrap it in number() to do maths
 show f"Hi {name}, next year you'll be {age + 1}"
 ```
 
-A few builtins you'll reach for early (the [full list](builtins-reference.md) has all 99):
+A few builtins you'll reach for early (the [full list](builtins-reference.md) has all 117):
 
 ```sprout
 range(5)                ~ 0 1 2 3 4    ·  range(1, 4) -> 1 2 3

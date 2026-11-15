@@ -1,0 +1,57 @@
+~ Evaluating a text literal hands out the program's own text without copying it. That is only
+~ safe because text is never changed in place: growing or transforming a value must always
+~ produce a new one and leave the literal as it was. Guarded script: prints "FAIL ..." on any
+~ wrong result.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ the same literal, evaluated on every turn, is the same every time even though the value it
+~ was put in grows
+make grown = []
+repeat 3 times:
+    make s = "seed"
+    set s += "!"
+    set s = s + s
+    add(grown, s)
+check("a literal is fresh on every turn", grown, ["seed!seed!", "seed!seed!", "seed!seed!"])
+
+~ builtins that transform text do not touch the literal they were given
+task shout():
+    make base = "quiet"
+    make loud = upper(base)
+    make swapped = replace(base, "q", "Q")
+    make cut = slice(base, 0, 2)
+    give [base, loud, swapped, cut, trim("  quiet  "), "quiet" + ""]
+check("first call", shout(), ["quiet", "QUIET", "Quiet", "qu", "quiet", "quiet"])
+check("second call sees the same literal", shout(), ["quiet", "QUIET", "Quiet", "qu", "quiet", "quiet"])
+
+~ a literal used as a map key and as a map value; the map can change without touching it
+make m = {}
+repeat 2 times:
+    set m["key"] = "value"
+    set m["key"] += "+"
+check("literal key and value", m, {"key": "value+"})
+
+~ a literal kept by a closure long after the statement that made it
+task keeper():
+    make word = "kept"
+    give task(): word + "."
+make k = keeper()
+make junk = []
+repeat 2000 times:
+    add(junk, "x" + length(junk))
+check("literal held by a closure", k(), "kept.")
+
+~ every kind of value keeps its kind through a list, a map and a task call
+task same(v):
+    give v
+make things = [1.5, "t", yes, nothing, [1], {a: 1}, same]
+make kinds = []
+for each v in things:
+    make boxed = {held: same(v)}
+    add(kinds, kind_of(boxed["held"]))
+check("kinds round-trip", kinds, ["number", "text", "yes-no", "nothing", "list", "map", "task"])
+
+show "ok: literals are shared safely and values keep their kind"

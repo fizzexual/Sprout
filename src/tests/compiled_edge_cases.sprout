@@ -1,0 +1,336 @@
+~ Cases an independent review of `sprout compile` found (compiled and interpreted must agree).
+~ Interpreted, this is an ordinary guarded script: it prints "FAIL ..." on a wrong result. The
+~ compiler's check runs it both ways, as it does tests/compiled_tasks.sprout.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ ---------- a file-level variable is changed while this file's variables are being moved ----------
+~ `set total += b` turns the box into text with its `text` method, and that method makes a NEW
+~ file-level variable. Exactly four exist before the call, so the fifth moves all of them; the
+~ update must land in the moved variable, not in the old place.
+type Box:
+    make v
+    task text(self):
+        public make late = "made by text()"
+        give "box"
+make total = ""
+make one = 1
+make two = 2
+make three = 3
+task join_box(b):
+    set total += b
+    give total
+check("the update survives the move", join_box(Box(1)), "box")
+check("the file-level variable itself", total, "box")
+check("the variable made on the way", late, "made by text()")
+
+~ ---------- a declared type on a very long name: the message is cut at the same place ----------
+task long_name():
+    make verylongname_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: number = "text"
+    give 1
+make message = "no error"
+try:
+    long_name()
+caught e:
+    set message = e["message"]
+show length(message), message
+
+~ ---------- a long when / orwhen chain (it has to build, and every branch has to be reachable) ----------
+task pick(n):
+    when n == 0:
+        give "b0"
+    orwhen n == 1:
+        give "b1"
+    orwhen n == 2:
+        give "b2"
+    orwhen n == 3:
+        give "b3"
+    orwhen n == 4:
+        give "b4"
+    orwhen n == 5:
+        give "b5"
+    orwhen n == 6:
+        give "b6"
+    orwhen n == 7:
+        give "b7"
+    orwhen n == 8:
+        give "b8"
+    orwhen n == 9:
+        give "b9"
+    orwhen n == 10:
+        give "b10"
+    orwhen n == 11:
+        give "b11"
+    orwhen n == 12:
+        give "b12"
+    orwhen n == 13:
+        give "b13"
+    orwhen n == 14:
+        give "b14"
+    orwhen n == 15:
+        give "b15"
+    orwhen n == 16:
+        give "b16"
+    orwhen n == 17:
+        give "b17"
+    orwhen n == 18:
+        give "b18"
+    orwhen n == 19:
+        give "b19"
+    orwhen n == 20:
+        give "b20"
+    orwhen n == 21:
+        give "b21"
+    orwhen n == 22:
+        give "b22"
+    orwhen n == 23:
+        give "b23"
+    orwhen n == 24:
+        give "b24"
+    orwhen n == 25:
+        give "b25"
+    orwhen n == 26:
+        give "b26"
+    orwhen n == 27:
+        give "b27"
+    orwhen n == 28:
+        give "b28"
+    orwhen n == 29:
+        give "b29"
+    orwhen n == 30:
+        give "b30"
+    orwhen n == 31:
+        give "b31"
+    orwhen n == 32:
+        give "b32"
+    orwhen n == 33:
+        give "b33"
+    orwhen n == 34:
+        give "b34"
+    orwhen n == 35:
+        give "b35"
+    orwhen n == 36:
+        give "b36"
+    orwhen n == 37:
+        give "b37"
+    orwhen n == 38:
+        give "b38"
+    orwhen n == 39:
+        give "b39"
+    orwhen n == 40:
+        give "b40"
+    orwhen n == 41:
+        give "b41"
+    orwhen n == 42:
+        give "b42"
+    orwhen n == 43:
+        give "b43"
+    orwhen n == 44:
+        give "b44"
+    orwhen n == 45:
+        give "b45"
+    orwhen n == 46:
+        give "b46"
+    orwhen n == 47:
+        give "b47"
+    orwhen n == 48:
+        give "b48"
+    orwhen n == 49:
+        give "b49"
+    orwhen n == 50:
+        give "b50"
+    orwhen n == 51:
+        give "b51"
+    orwhen n == 52:
+        give "b52"
+    orwhen n == 53:
+        give "b53"
+    orwhen n == 54:
+        give "b54"
+    orwhen n == 55:
+        give "b55"
+    orwhen n == 56:
+        give "b56"
+    orwhen n == 57:
+        give "b57"
+    orwhen n == 58:
+        give "b58"
+    orwhen n == 59:
+        give "b59"
+    orwhen n == 60:
+        give "b60"
+    orwhen n == 61:
+        give "b61"
+    orwhen n == 62:
+        give "b62"
+    orwhen n == 63:
+        give "b63"
+    orwhen n == 64:
+        give "b64"
+    orwhen n == 65:
+        give "b65"
+    orwhen n == 66:
+        give "b66"
+    orwhen n == 67:
+        give "b67"
+    orwhen n == 68:
+        give "b68"
+    orwhen n == 69:
+        give "b69"
+    orwhen n == 70:
+        give "b70"
+    orwhen n == 71:
+        give "b71"
+    orwhen n == 72:
+        give "b72"
+    orwhen n == 73:
+        give "b73"
+    orwhen n == 74:
+        give "b74"
+    orwhen n == 75:
+        give "b75"
+    orwhen n == 76:
+        give "b76"
+    orwhen n == 77:
+        give "b77"
+    orwhen n == 78:
+        give "b78"
+    orwhen n == 79:
+        give "b79"
+    orwhen n == 80:
+        give "b80"
+    orwhen n == 81:
+        give "b81"
+    orwhen n == 82:
+        give "b82"
+    orwhen n == 83:
+        give "b83"
+    orwhen n == 84:
+        give "b84"
+    orwhen n == 85:
+        give "b85"
+    orwhen n == 86:
+        give "b86"
+    orwhen n == 87:
+        give "b87"
+    orwhen n == 88:
+        give "b88"
+    orwhen n == 89:
+        give "b89"
+    orwhen n == 90:
+        give "b90"
+    orwhen n == 91:
+        give "b91"
+    orwhen n == 92:
+        give "b92"
+    orwhen n == 93:
+        give "b93"
+    orwhen n == 94:
+        give "b94"
+    orwhen n == 95:
+        give "b95"
+    orwhen n == 96:
+        give "b96"
+    orwhen n == 97:
+        give "b97"
+    orwhen n == 98:
+        give "b98"
+    orwhen n == 99:
+        give "b99"
+    orwhen n == 100:
+        give "b100"
+    orwhen n == 101:
+        give "b101"
+    orwhen n == 102:
+        give "b102"
+    orwhen n == 103:
+        give "b103"
+    orwhen n == 104:
+        give "b104"
+    orwhen n == 105:
+        give "b105"
+    orwhen n == 106:
+        give "b106"
+    orwhen n == 107:
+        give "b107"
+    orwhen n == 108:
+        give "b108"
+    orwhen n == 109:
+        give "b109"
+    orwhen n == 110:
+        give "b110"
+    orwhen n == 111:
+        give "b111"
+    orwhen n == 112:
+        give "b112"
+    orwhen n == 113:
+        give "b113"
+    orwhen n == 114:
+        give "b114"
+    orwhen n == 115:
+        give "b115"
+    orwhen n == 116:
+        give "b116"
+    orwhen n == 117:
+        give "b117"
+    orwhen n == 118:
+        give "b118"
+    orwhen n == 119:
+        give "b119"
+    orwhen n == 120:
+        give "b120"
+    orwhen n == 121:
+        give "b121"
+    orwhen n == 122:
+        give "b122"
+    orwhen n == 123:
+        give "b123"
+    orwhen n == 124:
+        give "b124"
+    orwhen n == 125:
+        give "b125"
+    orwhen n == 126:
+        give "b126"
+    orwhen n == 127:
+        give "b127"
+    orwhen n == 128:
+        give "b128"
+    orwhen n == 129:
+        give "b129"
+    otherwise:
+        give "none"
+check("first branch", pick(0), "b0")
+check("a middle branch", pick(64), "b64")
+check("last branch", pick(129), "b129")
+check("otherwise", pick(500), "none")
+
+task falls_through(n):
+    make r = "start"
+    when n == 0:
+        set r = "zero"
+    orwhen n == 1:
+        set r = "one"
+    orwhen n == 2:
+        when r == "start":
+            set r = "two"
+    otherwise:
+        set r = "many"
+    give r + "!"
+check("a chain that does not give", [falls_through(0), falls_through(1), falls_through(2), falls_through(9)], ["zero!", "one!", "two!", "many!"])
+
+task chain_in_a_loop(xs):
+    make out = []
+    for each x in xs:
+        when x == 1:
+            skip
+        orwhen x == 3:
+            stop
+        otherwise:
+            add(out, x)
+        add(out, "after")
+    give out
+check("skip and stop from a chain", chain_in_a_loop([0, 1, 2, 3, 4]), [0, "after", 2, "after"])
+
+show "ok: compiled edge cases"

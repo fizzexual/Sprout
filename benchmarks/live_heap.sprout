@@ -1,0 +1,13 @@
+~ A large LIVE heap: 200,000 small records kept in one list, then read back.
+~ This is what a parser or a document tree does. With a fixed collection threshold every
+~ collection re-marked all of it every 4 MB, so the time grew with the square of the data;
+~ since the threshold follows the live heap it grows in step with it.
+make people = []
+make i = 0
+repeat 200000 times:
+    add(people, {id: i, name: "person " + i, tags: ["a", "b"]})
+    set i += 1
+make total = 0
+for each p in people:
+    set total += p["id"] + length(p["tags"])
+show total

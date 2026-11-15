@@ -25,7 +25,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <urlmon.h>
 #include <io.h>         /* _setmode — clean LF stdout for `sprout format` */
 #include <fcntl.h>
 #endif
@@ -40,6 +39,11 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>   /* _NSGetExecutablePath, for `sprout bundle` */
 #endif
+
+/* The same answer as !strcmp(a, b), but a difference in the first character is caught without
+   a call. Looking up a name (a variable, a task, a builtin) compares it against many others,
+   and nearly all of those differ in their first character. */
+#define STREQ(a, b) ((a)[0] == (b)[0] && !strcmp((a), (b)))
 
 static char *dup_str(const char *s) { size_t n = strlen(s) + 1; char *p = (char *)malloc(n); memcpy(p, s, n); return p; }
 static char *gc_strdup(const char *s);   /* a GC-tracked copy of s (defined just after the GC allocator below) */
@@ -62,6 +66,9 @@ static int utf8_clen(unsigned char c) {
   if ((c >> 3) == 0x1E) return 4;
   return 1;
 }
+/* How far to step from p (not at the end) to the next character: the length its first byte
+   announces, but never past the end of the text - a text can end in the middle of a character. */
+static int utf8_step(const char *p) { int cl = utf8_clen((unsigned char)p[0]), k = 1; while (k < cl && p[k]) k++; return k; }
 
 /* ------------------------------------------------------------------ values */
 typedef enum { V_NUM, V_STR, V_BOOL, V_NONE, V_LIST, V_MAP, V_TASK } VType;
@@ -71,11 +78,24 @@ static const char *taskdef_name(TaskDef *t);   /* TaskDef's fields aren't known 
 typedef struct { Value *items; int n, cap; } SList;
 /* keys[]/vals[] stay insertion-ordered (so iteration order is unchanged); idx[] is an
    open-addressing hash index (storing position+1, 0 = empty) that makes key lookup O(1). */
-typedef struct { char **keys; Value *vals; int n, cap; int *idx; int idxcap; const char *classname; } SMap;  /* classname != NULL marks an object instance of that type */
-struct Value { VType type; double num; char *str; int boolean; SList *list; SMap *map; TaskDef *task; };
+/* A record's key names: an ordered list of distinct names, shared by every map built from a
+   literal with those keys, and kept for the life of the program (see map_new_shaped). */
+typedef struct MapShape { char **keys; int n; unsigned int hash; } MapShape;
+typedef struct { char **keys; Value *vals; int n, cap; int *idx; int idxcap; const char *classname; MapShape *shape; } SMap;  /* classname != NULL marks an object instance of that type */
+/* A value is its type tag plus ONE payload, so the payload fields share storage: 16 bytes
+   instead of 56. Only the field that matches `type` holds anything - read v.num only when
+   v.type == V_NUM, v.str only when V_STR, and so on. (V_NONE has no payload.) Every list
+   item, map value and variable is one of these, so this is most of a program's memory. */
+struct Value { VType type; union { double num; char *str; int boolean; SList *list; SMap *map; TaskDef *task; }; };
 
 static Value vnum(double n)  { Value v = {0}; v.type = V_NUM;  v.num = n; return v; }
 static Value vstr(const char *s) { Value v = {0}; v.type = V_STR; v.str = gc_strdup(s ? s : ""); return v; }
+/* Text that is never freed or changed (a string literal in the parsed program) can be handed
+   out as a value WITHOUT a copy. Sprout text is immutable - no builtin writes through a value's
+   str - and the collector ignores a pointer it does not own, so sharing is safe. Evaluating a
+   literal used to allocate a fresh GC string every time (57% of all allocations in the text
+   browser, e.g. the key in st["buf"]); now it allocates nothing. */
+static Value vstr_shared(const char *permanent) { Value v = {0}; v.type = V_STR; v.str = (char *)(permanent ? permanent : ""); return v; }
 static Value vbool(int b)    { Value v = {0}; v.type = V_BOOL; v.boolean = b; return v; }
 static Value vnone(void)     { Value v = {0}; v.type = V_NONE; return v; }
 static Value vlist(SList *l) { Value v = {0}; v.type = V_LIST; v.list = l; return v; }
@@ -91,15 +111,153 @@ static Value vtask(TaskDef *t){ Value v = {0}; v.type = V_TASK; v.task = t; retu
    strings that map keys / env names / module tables own stay plain malloc — they live in
    places the conservative scan never reaches, so the GC must not touch them. */
 typedef enum { GC_LIST, GC_MAP, GC_ENV, GC_TASK, GC_STR } GCKind;
-typedef struct GCObj { struct GCObj *next; GCKind kind; int mark; } GCObj;
+typedef struct GCObj { struct GCObj *next; unsigned char kind, mark; unsigned int size; } GCObj;   /* kind: a GCKind; size: the bytes asked for at allocation */
 static GCObj *gc_all = NULL;                        /* every live collectible allocation */
-static size_t gc_bytes = 0, gc_threshold = 4u << 20;   /* collect once ~4 MB has been allocated since the last GC */
+#ifndef GC_LIVE_DIV
+#define GC_LIVE_DIV 2                               /* next threshold = live bytes / this (2: garbage stays under half the live heap) */
+#endif
+#define GC_MIN_THRESHOLD ((size_t)4u << 20)        /* never collect more often than once per ~4 MB allocated */
+static size_t gc_bytes = 0, gc_threshold = GC_MIN_THRESHOLD;   /* collect once this much has been allocated since the last GC (grows with the live heap - see gc_collect) */
 static int gc_stress = 0;                           /* SPROUT_GC_STRESS=1 -> collect aggressively (testing) */
+/* The set of the addresses of all collectible objects. The collector asks it "is this word
+   one of ours?" for each word on the C stack and for every pointer it follows. It is kept up
+   to date as objects are made (one insert, while the new object is still in the cache) and
+   refilled with the survivors while sweeping - so a collection walks the list of all objects
+   ONCE. It used to walk it three times (count them, register them, sweep them), and those
+   walks were the largest single cost of a collection. Open addressing, at most half full. */
+static void **gc_set = NULL; static size_t gc_setcap = 0;
+static size_t gc_nobjs = 0;                         /* how many objects are on gc_all right now */
+static void gc_set_put(void *p) { size_t mask = gc_setcap - 1, i = ((size_t)p >> 4) & mask; while (gc_set[i]) i = (i + 1) & mask; gc_set[i] = p; }
+static void gc_set_resize(size_t cap) {             /* cap: a power of two, at least twice the object count */
+  void **old = gc_set; size_t oldcap = gc_setcap;
+  void **fresh = (void **)calloc(cap, sizeof(void *));
+  if (!fresh) fail(0, "ran out of memory.");
+  gc_set = fresh; gc_setcap = cap;
+  for (size_t i = 0; i < oldcap; i++) if (old[i]) gc_set_put(old[i]);
+  free(old);
+}
+/* Dead scopes, kept for reuse. A task call makes one scope and drops one, so handing a dead
+   one straight back skips a free and an allocation per call. The pool is what the last sweep
+   freed; whatever was not reused by the next sweep is released there. Not under
+   AddressSanitizer: it must keep seeing a freed scope as freed memory, or it could no longer
+   catch a scope that was collected while still in use. */
+#if defined(__SANITIZE_ADDRESS__)
+#  define GC_POOL_SCOPES 0
+#else
+#  define GC_POOL_SCOPES 1
+#endif
+static GCObj *gc_scope_pool = NULL;
+/* ---- pages -------------------------------------------------------------------------------
+   A small object (header + contents up to GC_SMALL_MAX bytes: every list, map, scope and task
+   value, and text up to 495 bytes) is a slot in a 64 KB page; all slots of a page have one size
+   (32, 48, ... 512 bytes). Pages are cut from 1 MB blocks that come from plain malloc and are
+   aligned by hand, so a page's address is always a multiple of 64 KB.
+     - Making an object takes a slot from a page of its size: one a sweep freed, else the next
+       never-used one, else a new page.
+     - "Is this word an object?" (the stack scan asks it for every word, marking for every
+       pointer it follows): round the word down to 64 KB; is that one of our pages (gc_ptab)?
+       is the word exactly where a slot's contents start? is the slot in use? No set of all
+       objects is needed, and nothing is inserted per object.
+     - A collection sweeps the pages one after another, in memory order. Dead slots become the
+       page's free list; a page with nothing alive goes to a pool that any size can take from.
+   Before, every object was its own malloc block on one long list, and a hash set of every
+   object's address was refilled at each collection; the sweep followed that list from block to
+   block all over the heap.
+   Objects larger than GC_SMALL_MAX keep the old scheme (own block, gc_all, gc_set). Under
+   AddressSanitizer ALL objects keep it (GC_PAGES 0): a freed object must stay a freed malloc
+   block, or the checker could no longer catch an object collected while still in use. In
+   stress mode (SPROUT_GC_STRESS) a freed slot's contents are overwritten with 0xDD, so anything
+   still using it shows itself as wrong output in page mode too.
+   Not done: giving empty 1 MB blocks back to the system. */
+#if !defined(GC_PAGES)
+#  if defined(__SANITIZE_ADDRESS__)
+#    define GC_PAGES 0
+#  else
+#    define GC_PAGES 1
+#  endif
+#endif
+#if GC_PAGES
+#define GC_PAGE_SIZE   ((size_t)65536)
+#define GC_PAGE_HDR    ((size_t)64)                   /* room for the GCPage at the start of each page; slots follow */
+#define GC_SMALL_MAX   ((size_t)512)                  /* header + contents; anything bigger is a "large" object */
+#define GC_NCLASS      31                             /* slot sizes 32, 48, ... 512 */
+#define GC_CHUNK_PAGES 16                             /* pages cut from one malloc block */
+#define GC_FREE        0xFF                           /* GCObj.kind of a slot that holds no object */
+typedef struct GCPage {
+  struct GCPage *next;               /* the next page of this slot size that has room, or the next page in the pool */
+  GCObj *free;                       /* slots freed by the last sweep, lowest address first */
+  unsigned int slot, nslots, bump;   /* bytes per slot; how many fit; how many have ever been handed out */
+  int cls;                           /* which slot size (0 = 32 bytes), or -1 while the page is in the pool */
+} GCPage;
+static GCPage **gc_pagev = NULL; static size_t gc_npages = 0, gc_pagecap = 0;   /* every page, for the sweep */
+static GCPage **gc_ptab = NULL; static size_t gc_ptabcap = 0;                    /* the same pages hashed by address; at most half full */
+static GCPage *gc_avail[GC_NCLASS];                  /* per slot size: the pages with room */
+static GCPage *gc_pool = NULL;                       /* pages with nothing alive */
+static char *gc_chunk = NULL; static size_t gc_chunk_left = 0;                   /* the block pages are being cut from */
+static void gc_ptab_put(GCPage *pg) { size_t mask = gc_ptabcap - 1, i = ((size_t)pg >> 16) & mask; while (gc_ptab[i]) i = (i + 1) & mask; gc_ptab[i] = pg; }
+static GCPage *gc_page_of(void *p) {                 /* the page p points into, or NULL when p is not inside one of ours */
+  if (!gc_ptabcap) return NULL;
+  GCPage *base = (GCPage *)((size_t)p & ~(GC_PAGE_SIZE - 1));
+  size_t mask = gc_ptabcap - 1, i = ((size_t)base >> 16) & mask;
+  while (gc_ptab[i]) { if (gc_ptab[i] == base) return base; i = (i + 1) & mask; }
+  return NULL;
+}
+static GCPage *gc_page_new(int cls) {                /* a page for slots of this size: from the pool, else cut from a block */
+  GCPage *pg = gc_pool;
+  if (pg) gc_pool = pg->next;
+  else {
+    if (!gc_chunk_left) {
+      char *block = (char *)malloc((GC_CHUNK_PAGES + 1) * GC_PAGE_SIZE);    /* one page more than needed: 16 aligned pages fit wherever malloc put it */
+      if (!block) fail(0, "ran out of memory.");
+      gc_chunk = (char *)(((size_t)block + GC_PAGE_SIZE - 1) & ~(GC_PAGE_SIZE - 1)); gc_chunk_left = GC_CHUNK_PAGES;
+    }
+    pg = (GCPage *)gc_chunk; gc_chunk += GC_PAGE_SIZE; gc_chunk_left--;
+    if (gc_npages >= gc_pagecap) {
+      gc_pagecap = gc_pagecap ? gc_pagecap * 2 : 64;
+      gc_pagev = (GCPage **)realloc(gc_pagev, gc_pagecap * sizeof(GCPage *));
+      if (!gc_pagev) fail(0, "ran out of memory.");
+    }
+    gc_pagev[gc_npages++] = pg;
+    if (gc_npages * 2 > gc_ptabcap) {                /* keep the address table at most half full: rebuild it twice as large */
+      free(gc_ptab);
+      gc_ptabcap = gc_ptabcap ? gc_ptabcap * 2 : 128;
+      gc_ptab = (GCPage **)calloc(gc_ptabcap, sizeof(GCPage *));
+      if (!gc_ptab) fail(0, "ran out of memory.");
+      for (size_t k = 0; k < gc_npages; k++) gc_ptab_put(gc_pagev[k]);
+    } else gc_ptab_put(pg);
+  }
+  pg->cls = cls; pg->slot = (unsigned int)(cls + 2) * 16; pg->nslots = (unsigned int)((GC_PAGE_SIZE - GC_PAGE_HDR) / pg->slot);
+  pg->bump = 0; pg->free = NULL; pg->next = NULL;
+  return pg;
+}
+#endif
 static void *gc_alloc(GCKind kind, size_t size) {   /* a zeroed object + header, tracked for sweeping */
-  GCObj *h = (GCObj *)calloc(1, sizeof(GCObj) + size);
+#if GC_PAGES
+  if (sizeof(GCObj) + size <= GC_SMALL_MAX) {         /* a small object: a slot in a page of its size */
+    int c = (int)((sizeof(GCObj) + size + 15) / 16) - 2; if (c < 0) c = 0;
+    GCPage *pg = gc_avail[c]; GCObj *s = NULL;
+    while (pg) {
+      if (pg->free) { s = pg->free; pg->free = s->next; break; }                                                 /* a slot the last sweep freed */
+      if (pg->bump < pg->nslots) { s = (GCObj *)((char *)pg + GC_PAGE_HDR + (size_t)pg->bump * pg->slot); pg->bump++; break; }   /* the next never-used slot */
+      pg = gc_avail[c] = pg->next;                    /* full: off the list until a sweep frees something in it */
+    }
+    if (!s) { pg = gc_page_new(c); gc_avail[c] = pg; s = (GCObj *)((char *)pg + GC_PAGE_HDR); pg->bump = 1; }
+    if (kind != GC_STR) memset(s + 1, 0, size);       /* text is written in full by whoever makes it: not zeroed first */
+    s->next = NULL; s->kind = (unsigned char)kind; s->mark = 0; s->size = (unsigned int)size;
+    gc_bytes += size;
+    return (void *)(s + 1);
+  }
+#endif
+  GCObj *h;
+  if (kind == GC_ENV && gc_scope_pool) { h = gc_scope_pool; gc_scope_pool = h->next; memset(h, 0, sizeof(GCObj) + size); }   /* every scope has the same size */
+  else if (kind == GC_STR) { h = (GCObj *)malloc(sizeof(GCObj) + size); if (h) h->mark = 0; }   /* text is written in full by whoever makes it: not zeroed first */
+  else h = (GCObj *)calloc(1, sizeof(GCObj) + size);
   if (!h) fail(0, "ran out of memory.");
-  h->kind = kind; h->next = gc_all; gc_all = h;
+  h->kind = (unsigned char)kind; h->size = size > 0xFFFFFFFFu ? 0xFFFFFFFFu : (unsigned int)size;
+  h->next = gc_all; gc_all = h;
   gc_bytes += size;
+  if (++gc_nobjs * 2 > gc_setcap) gc_set_resize(gc_setcap ? gc_setcap * 2 : 1024);
+  gc_set_put((void *)(h + 1));
   return (void *)(h + 1);
 }
 #define GC_HDR(p) ((GCObj *)(p) - 1)
@@ -108,6 +266,16 @@ static void *gc_alloc(GCKind kind, size_t size) {   /* a zeroed object + header,
    vstr_take() does the same but frees a malloc'd original (used for builtin-built buffers). */
 static char *gc_strdup(const char *s) { size_t n = strlen(s) + 1; char *p = (char *)gc_alloc(GC_STR, n); memcpy(p, s, n); return p; }
 static Value vstr_take(char *owned) { Value v = vstr(owned ? owned : ""); free(owned); return v; }
+static Value vstr_n(const char *s, size_t n) {       /* text from n bytes of s: one allocation, one copy */
+  char *p = (char *)gc_alloc(GC_STR, n + 1); memcpy(p, s, n); p[n] = 0;
+  Value v = {0}; v.type = V_STR; v.str = p; return v;
+}
+static char g_one_char[128][2];
+static Value vchar(const char *one) {                /* one character of text: a plain ASCII one is a shared constant, never an object */
+  unsigned char c = (unsigned char)one[0];
+  if (c && c < 128 && !one[1]) { g_one_char[c][0] = (char)c; Value v = {0}; v.type = V_STR; v.str = g_one_char[c]; return v; }
+  return vstr(one);
+}
 
 static SList *list_new(void) { return (SList *)gc_alloc(GC_LIST, sizeof(SList)); }
 static void list_push(SList *l, Value x) {
@@ -122,14 +290,81 @@ static void list_push(SList *l, Value x) {
   l->items[l->n++] = x;
 }
 static SMap *map_new(void) { return (SMap *)gc_alloc(GC_MAP, sizeof(SMap)); }
+/* ---- records ---------------------------------------------------------------------------
+   A map written as a literal with 1 to MAP_RECORD_MAX keys - {tag: t, attrs: a, kids: k} - is
+   stored as a record: `keys` points at the shared name list of its shape (the map owns no key
+   text), and `vals` points just behind the SMap, inside the same collector object. One
+   allocation instead of six, and about 150 bytes less for a three-key map.
+   Everything that only READS a map (keys[i], vals[i], n) cannot tell the difference, and
+   updating the value of a key it already has is the same store. The three places that change
+   WHICH keys a map has (map_set with a new key, remove, forget) call map_own() first: it gives
+   the map its own key copies and its own arrays, and from then on it is an ordinary map. The two
+   places that free a map skip what a record does not own.
+   Literals with more keys stay ordinary maps: they are used as lookup tables and want the hash
+   index. Maps built key by key, objects made from a type, and parsed data are ordinary too. */
+#define MAP_RECORD_MAX 8
+static MapShape **g_shapes = NULL; static int g_nshapes = 0, g_capshapes = 0;   /* every shape, hashed by its names; open addressing, at most half full */
+static unsigned int shape_hash(char **keys, int n) {
+  unsigned int h = 2166136261u;
+  for (int i = 0; i < n; i++) { for (const char *c = keys[i]; *c; c++) { h ^= (unsigned char)*c; h *= 16777619u; } h ^= 0xFFu; h *= 16777619u; }
+  return h;
+}
+static MapShape *shape_get(char **keys, int n) {       /* the shared list for these n distinct names in this order (made on first use) */
+  unsigned int h = shape_hash(keys, n);
+  if (g_capshapes) {
+    unsigned int mask = (unsigned int)g_capshapes - 1, at = h & mask;
+    while (g_shapes[at]) {
+      MapShape *sh = g_shapes[at];
+      if (sh->hash == h && sh->n == n) {
+        int same = 1;
+        for (int i = 0; i < n && same; i++) if (strcmp(sh->keys[i], keys[i]) != 0) same = 0;
+        if (same) return sh;
+      }
+      at = (at + 1) & mask;
+    }
+  }
+  MapShape *sh = (MapShape *)malloc(sizeof(MapShape));
+  char **own = (char **)malloc((size_t)n * sizeof(char *));
+  if (!sh || !own) fail(0, "ran out of memory.");
+  for (int i = 0; i < n; i++) own[i] = dup_str(keys[i]);
+  sh->keys = own; sh->n = n; sh->hash = h;
+  if ((g_nshapes + 1) * 2 > g_capshapes) {             /* grow the table and put every shape back in */
+    int cap = g_capshapes ? g_capshapes * 2 : 64;
+    MapShape **fresh = (MapShape **)calloc((size_t)cap, sizeof(MapShape *));
+    if (!fresh) fail(0, "ran out of memory.");
+    for (int k = 0; k < g_capshapes; k++) if (g_shapes[k]) { unsigned int at = g_shapes[k]->hash & (unsigned int)(cap - 1); while (fresh[at]) at = (at + 1) & (unsigned int)(cap - 1); fresh[at] = g_shapes[k]; }
+    free(g_shapes); g_shapes = fresh; g_capshapes = cap;
+  }
+  { unsigned int mask = (unsigned int)g_capshapes - 1, at = h & mask; while (g_shapes[at]) at = (at + 1) & mask; g_shapes[at] = sh; }
+  g_nshapes++;
+  return sh;
+}
+static SMap *map_new_shaped(MapShape *sh) {            /* a record: all its keys present, every value `nothing` until it is stored */
+  SMap *m = (SMap *)gc_alloc(GC_MAP, sizeof(SMap) + (size_t)sh->n * sizeof(Value));
+  m->keys = sh->keys; m->vals = (Value *)(m + 1); m->n = sh->n; m->cap = sh->n; m->shape = sh;
+  for (int i = 0; i < sh->n; i++) m->vals[i].type = V_NONE;
+  return m;
+}
+static void map_own(SMap *m) {                         /* a record is about to gain or lose a key: make it an ordinary map */
+  if (!m->shape) return;
+  int cap = m->n < 4 ? 4 : m->n * 2;
+  char **nk = (char **)malloc((size_t)cap * sizeof(char *));
+  Value *nv = (Value *)malloc((size_t)cap * sizeof(Value));
+  if (!nk || !nv) fail(0, "ran out of memory building a map.");
+  for (int i = 0; i < m->n; i++) { nk[i] = dup_str(m->keys[i]); nv[i] = m->vals[i]; gc_bytes += strlen(nk[i]) + 1; }
+  gc_bytes += (size_t)cap * (sizeof(char *) + sizeof(Value));
+  m->keys = nk; m->vals = nv; m->cap = cap; m->shape = NULL;
+}
 static unsigned map_hash(const char *s) {            /* FNV-1a */
   unsigned h = 2166136261u;
   while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
   return h;
 }
-/* find k -> its position in keys[]/vals[], or -1. O(1) average via the hash index. */
+#define MAP_LINEAR 8                                 /* up to this many keys a map has no hash index: comparing a few keys is as fast, and the index cost 64 bytes and an allocation per map */
+typedef char map_record_needs_no_index[(MAP_RECORD_MAX <= MAP_LINEAR) ? 1 : -1];   /* a record has no hash index, so it must stay within the size that is searched key by key */
+/* find k -> its position in keys[]/vals[], or -1. A small map is searched key by key; a larger one through its hash index, O(1) on average. */
 static int map_index(SMap *m, const char *k) {
-  if (m->idxcap == 0) {                              /* no index yet (empty map) */
+  if (m->idxcap == 0) {                              /* no index: an empty or a small map (up to MAP_LINEAR keys) */
     for (int i = 0; i < m->n; i++) if (!strcmp(m->keys[i], k)) return i;
     return -1;
   }
@@ -149,6 +384,7 @@ static void map_idx_put(SMap *m, int pos) {          /* record keys[pos] -> pos 
 /* (re)build the index from keys[], sized to keep the load factor <= 1/2. Call after any
    change that shifts positions (e.g. remove), and to grow as the map fills. */
 static void map_reindex(SMap *m) {
+  if (!m->idx && m->n <= MAP_LINEAR) return;         /* a small map is searched key by key: no index to build, grow or keep in step */
   int old = m->idx ? m->idxcap : 0;
   m->idxcap = m->idxcap ? m->idxcap : 16;
   while (m->idxcap < m->n * 2) m->idxcap *= 2;
@@ -161,9 +397,10 @@ static void map_reindex(SMap *m) {
 static void map_set(SMap *m, const char *k, Value x) {
   int i = map_index(m, k);
   if (i >= 0) { m->vals[i] = x; return; }
+  if (m->shape) map_own(m);                           /* a new key: a record becomes an ordinary map first (tested here, not only inside map_own: with the bare call MSVC laid the interpreter out 20 % slower) */
   if (m->n >= m->cap) {
     int old = m->cap;
-    m->cap = m->cap ? m->cap * 2 : 8;
+    m->cap = m->cap ? m->cap * 2 : 4;
     char **nk = (char **)realloc(m->keys, m->cap * sizeof(char *));
     Value *nv = (Value *)realloc(m->vals, m->cap * sizeof(Value));
     if (!nk || !nv) fail(0, "ran out of memory building a map.");
@@ -264,9 +501,10 @@ static char *stringify_inner(Value v) {
 static const char *type_name(Value v) {
   switch (v.type) { case V_NUM: return "a number"; case V_STR: return "text"; case V_BOOL: return "a yes/no"; case V_LIST: return "a list"; case V_MAP: return "a map"; case V_TASK: return "a task"; default: return "nothing"; }
 }
-static int is_truthy(Value v) {
-  switch (v.type) { case V_NUM: return v.num != 0; case V_STR: return v.str && v.str[0]; case V_BOOL: return v.boolean; case V_LIST: return v.list && v.list->n > 0; case V_MAP: return v.map && v.map->n > 0; case V_TASK: return 1; default: return 0; }
+static int truthy_p(const Value *v) {   /* the one rule for "is it true"; by address, so compiled tasks call it without copying the value */
+  switch (v->type) { case V_NUM: return v->num != 0; case V_STR: return v->str && v->str[0]; case V_BOOL: return v->boolean; case V_LIST: return v->list && v->list->n > 0; case V_MAP: return v->map && v->map->n > 0; case V_TASK: return 1; default: return 0; }
 }
+static int is_truthy(Value v) { return truthy_p(&v); }
 static int g_eq_depth = 0;
 static int values_equal_inner(Value a, Value b);
 static int values_equal(Value a, Value b) {
@@ -371,8 +609,8 @@ static Value g_fail_override;
 static Value current_error_value(void) {
   if (g_have_fail_override) { g_have_fail_override = 0; return g_fail_override; }
   SMap *m = map_new();
-  map_set(m, "message", vstr_take(dup_str(g_err_msg)));
-  map_set(m, "kind",    vstr_take(dup_str(g_err_kind ? g_err_kind : "error")));
+  map_set(m, "message", vstr(g_err_msg));
+  map_set(m, "kind",    vstr(g_err_kind ? g_err_kind : "error"));
   map_set(m, "line",    vnum((double)g_err_line));
   return vmap(m);
 }
@@ -661,6 +899,9 @@ typedef struct Expr {
   char **keys;                            /* E_MAP keys (parallel to args) */
   struct Expr *target, *index;            /* E_INDEX: target[index] */
   TaskDef *lambda;                        /* E_LAMBDA: the anonymous task's static template (home set at eval) */
+  int aot_id;                             /* this expression's number within its task (compiled tasks name a node by it) */
+  int bid;                                /* E_CALL: the builtin this name is, once looked up (0 = not yet, -1 = not a builtin) */
+  MapShape *shape; int *shape_at;         /* E_MAP with 1..MAP_RECORD_MAX keys: its shape, and for each written key its place in it (looked up once) */
 } Expr;
 
 typedef enum { S_MAKE, S_SET, S_SHOW, S_WHEN, S_MATCH, S_REPEAT_TIMES, S_REPEAT_WHILE, S_TASK, S_GIVE, S_EXPR, S_FOREACH, S_INDEXSET, S_USE, S_LEARN, S_TEST, S_EXPECT, S_EXPECT_ERROR, S_TRY, S_FAIL, S_STOP, S_SKIP, S_TYPE } SKind;
@@ -1264,19 +1505,31 @@ static Stmt **parse_program(int *count) {
 
 /* -------------------------------------------------------------- interpreter */
 typedef struct { char *name; Value val; } Var;
-typedef struct Env { Var *vars; int n, cap; struct Env *parent; } Env;
+/* A scope keeps its first ENV_OWN variables inside itself (`own`), so making one costs a
+   single allocation; `vars` points at `own` until a fifth variable moves them to the heap.
+   A task call used to cost two allocations (the scope, then its variable array). */
+#define ENV_OWN 4
+typedef struct Env { Var *vars; int n, cap; struct Env *parent; Var own[ENV_OWN]; } Env;
 static Env *global_env;           /* the PUBLIC space: shared by every file in the project */
 static Env *cur_file_env = NULL;  /* the file scope currently running its top-level code */
 static int  cur_fileid = 0;       /* which file's code is executing (for private-task visibility) */
 static int  g_next_fileid = 0;
 
-static Env *env_new(Env *parent) { Env *e = (Env *)gc_alloc(GC_ENV, sizeof(Env)); e->parent = parent; return e; }
-static Value *env_local(Env *e, const char *name) { for (int i = 0; i < e->n; i++) if (!strcmp(e->vars[i].name, name)) return &e->vars[i].val; return NULL; }
+static Env *env_new(Env *parent) { Env *e = (Env *)gc_alloc(GC_ENV, sizeof(Env)); e->parent = parent; e->vars = e->own; e->cap = ENV_OWN; return e; }
+static Value *env_local(Env *e, const char *name) { for (int i = 0; i < e->n; i++) if (e->vars[i].name == name || STREQ(e->vars[i].name, name)) return &e->vars[i].val; return NULL; }
 static Value *env_find(Env *e, const char *name) { for (; e; e = e->parent) { Value *v = env_local(e, name); if (v) return v; } return NULL; }
 static void env_define(Env *e, const char *name, Value v) {
   Value *slot = env_local(e, name);
   if (slot) { *slot = v; return; }
-  if (e->n >= e->cap) { int old = e->cap; e->cap = e->cap ? e->cap * 2 : 8; e->vars = (Var *)realloc(e->vars, e->cap * sizeof(Var)); gc_bytes += (size_t)(e->cap - old) * sizeof(Var); }
+  if (e->n >= e->cap) {
+    int old = e->cap, bigger = old * 2;
+    Var *nv;
+    if (e->vars == e->own) { nv = (Var *)malloc((size_t)bigger * sizeof(Var)); if (nv) memcpy(nv, e->own, (size_t)e->n * sizeof(Var)); }   /* leaving the built-in slots */
+    else nv = (Var *)realloc(e->vars, (size_t)bigger * sizeof(Var));
+    if (!nv) fail(0, "ran out of memory.");
+    e->vars = nv; e->cap = bigger;
+    gc_bytes += (size_t)(bigger - old) * sizeof(Var);
+  }
   /* Borrow the name — every caller passes a permanent string (an AST identifier: a task
      param, a `make`/`for each` target, a destructure name, …), so there's no need to copy
      it per definition. (This is hot: a recursive call binds its params on every call.) */
@@ -1296,17 +1549,17 @@ static void env_assign(Env *e, const char *name, Value v, int line) {
 
 /* tasks: top-level functions, hoisted so call order doesn't matter */
 struct TaskDef { char *name; char **params; int nparams; Expr **defaults; char **ptypes; char *rettype; Stmt **body; int nbody; int line;
-                 int is_public; int fileid; Env *home; Env *file_env; char *owner_type; };   /* home = closure/scope base; file_env = where `public make` lands; owner_type = the type a method is defined on (NULL for plain tasks/lambdas, so `super` knows the parent). TaskDef typedef is forward-declared up by Value */
+                 int is_public; int fileid; Env *home; Env *file_env; char *owner_type; void (*native)(Value *ret, Value *args, Env *home); };   /* home = closure/scope base; file_env = where `public make` lands; owner_type = the type a method is defined on (NULL for plain tasks/lambdas, so `super` knows the parent). TaskDef typedef is forward-declared up by Value */
 static const char *taskdef_name(TaskDef *t) { return (t && t->name) ? t->name : "?"; }
 static TaskDef *tasks = NULL; static int ntasks = 0, captasks = 0;
 /* bare calls only see tasks of the CURRENT file; cross-file goes through a module namespace */
 static TaskDef *task_find(const char *name) {
-  for (int i = 0; i < ntasks; i++) if (tasks[i].fileid == cur_fileid && !strcmp(tasks[i].name, name)) return &tasks[i];
+  for (int i = 0; i < ntasks; i++) if (tasks[i].fileid == cur_fileid && STREQ(tasks[i].name, name)) return &tasks[i];
   return NULL;
 }
 /* a PUBLIC task of a specific file, reached as module.name() */
 static TaskDef *task_find_public(int fileid, const char *name) {
-  for (int i = 0; i < ntasks; i++) if (tasks[i].fileid == fileid && tasks[i].is_public && !strcmp(tasks[i].name, name)) return &tasks[i];
+  for (int i = 0; i < ntasks; i++) if (tasks[i].fileid == fileid && tasks[i].is_public && STREQ(tasks[i].name, name)) return &tasks[i];
   return NULL;
 }
 static void task_register(Stmt *s, int fileid, Env *home) {
@@ -1316,7 +1569,7 @@ static void task_register(Stmt *s, int fileid, Env *home) {
   if (ntasks >= captasks) { captasks = captasks ? captasks * 2 : 8; tasks = (TaskDef *)realloc(tasks, captasks * sizeof(TaskDef)); }
   TaskDef *t = &tasks[ntasks++];
   t->name = s->name; t->params = s->params; t->nparams = s->nparams; t->defaults = s->pdefaults; t->ptypes = s->ptypes; t->rettype = s->rettype; t->body = s->body; t->nbody = s->nbody; t->line = s->line;
-  t->is_public = s->is_public; t->fileid = fileid; t->home = home; t->file_env = home; t->owner_type = NULL;
+  t->is_public = s->is_public; t->fileid = fileid; t->home = home; t->file_env = home; t->owner_type = NULL; t->native = NULL;
 }
 
 /* Parse an anonymous task literal (lambda):  task(a, b): expr   or   task(a):\n<indented block>.
@@ -1431,22 +1684,32 @@ static int g_test_failed = 0;          /* did the current test fail? */
    At a safe point (the top of each statement) we mark everything reachable from a few
    precise global roots PLUS anything the C stack/registers point at, then free the rest.
    Over-approximating the roots means we never free a live object. */
-static void **gc_set = NULL; static size_t gc_setcap = 0;   /* live-object pointer set, rebuilt per collection */
 static GCObj *gc_lookup(void *p) {          /* is p a live collectible object? -> its header, else NULL */
+#if GC_PAGES
+  { GCPage *pg = p ? gc_page_of(p) : NULL;
+    if (pg) {                                         /* inside one of our pages: an object only if it is exactly where a used slot's contents start */
+      size_t off = (size_t)((char *)p - (char *)pg);
+      if (off < GC_PAGE_HDR + sizeof(GCObj)) return NULL;
+      unsigned int rel = (unsigned int)(off - GC_PAGE_HDR), idx = rel / pg->slot;
+      if (rel - idx * pg->slot != sizeof(GCObj) || idx >= pg->bump) return NULL;
+      GCObj *h = (GCObj *)((char *)pg + GC_PAGE_HDR + (size_t)idx * pg->slot);
+      return h->kind == GC_FREE ? NULL : h;
+    } }
+#endif
   if (!p || gc_setcap == 0) return NULL;
   size_t mask = gc_setcap - 1, i = ((size_t)p >> 4) & mask;
   while (gc_set[i]) { if (gc_set[i] == p) return GC_HDR(p); i = (i + 1) & mask; }
   return NULL;
 }
-static void gc_set_put(void *p) { size_t mask = gc_setcap - 1, i = ((size_t)p >> 4) & mask; while (gc_set[i]) i = (i + 1) & mask; gc_set[i] = p; }
 /* Marking uses an explicit WORKLIST, not recursion, so arbitrarily deep structures
    (a 30k-nested list, a long parent chain) can never overflow the C stack. The mark bit
    doubles as the "already discovered" guard, which also terminates cycles. */
 static GCObj **gc_work = NULL; static size_t gc_workn = 0, gc_workcap = 0;
+static size_t gc_marked = 0;                    /* objects marked in the collection under way = the survivors */
 static void gc_push(void *p) {                 /* discover an object: mark it + queue it to scan */
   GCObj *h = gc_lookup(p);
   if (!h || h->mark) return;
-  h->mark = 1;
+  h->mark = 1; gc_marked++;
   if (gc_workn >= gc_workcap) { gc_workcap = gc_workcap ? gc_workcap * 2 : 1024; gc_work = (GCObj **)realloc(gc_work, gc_workcap * sizeof(GCObj *)); }
   gc_work[gc_workn++] = h;
 }
@@ -1474,57 +1737,147 @@ static void gc_drain(void) {                    /* process the worklist iterativ
 #else
 #  define GC_NO_ASAN
 #endif
-static void GC_NO_ASAN gc_scan_range(char *lo, char *hi) { for (; lo + sizeof(void *) <= hi; lo += sizeof(void *)) gc_push(*(void **)lo); }
-static void gc_collect(void) {
+/* A word on the stack or in a register keeps an object alive if it is the object's address
+   (what gc_alloc returned) OR the address of its header just before it. The second case is
+   real: after inlining gc_alloc, a compiler may keep only the allocation's base address in a
+   register and re-derive the object pointer from it each time (MSVC /O2 did exactly that for
+   the frame in call_task_def). Recognising only the exact object address then frees a call
+   frame that is still running. */
+static void GC_NO_ASAN gc_scan_range(char *lo, char *hi) {
+  for (; lo + sizeof(void *) <= hi; lo += sizeof(void *)) {
+    void *w = *(void **)lo;
+    gc_push(w);
+    gc_push((void *)((size_t)w + sizeof(GCObj)));
+  }
+}
+/* Never inlined, so its frame lies BELOW the whole frame of gc_collect (and of whatever
+   gc_collect was inlined into): every register that function saved, and every local it
+   spilled, is inside the range scanned from here up to the outermost stack address. Taking
+   the address of a local in gc_collect itself only bounds the stack from wherever the
+   compiler happened to place that one local. */
+#if defined(_MSC_VER)
+#  define GC_NOINLINE __declspec(noinline)
+#else
+#  define GC_NOINLINE __attribute__((noinline))
+#endif
+GC_NOINLINE static void GC_NO_ASAN gc_scan_stack(void) {
+  char marker; char *lo = &marker, *hi = gc_stack_bottom;
+  if (lo > hi) { char *t = lo; lo = hi; hi = t; }
+  while ((size_t)lo % sizeof(void *)) lo++;
+  gc_scan_range(lo, hi);
+}
+/* Roughly what one live object holds, its own arrays included - the same memory gc_bytes
+   counted when it was allocated or grown. Used to size the next collection threshold. */
+static size_t gc_obj_bytes(GCObj *h) {
+  void *p = (void *)(h + 1);
+  switch (h->kind) {
+    case GC_LIST: return sizeof(SList) + (size_t)((SList *)p)->cap * sizeof(Value);
+    case GC_MAP:  { SMap *m = (SMap *)p; return sizeof(SMap) + (size_t)m->cap * ((m->shape ? 0 : sizeof(char *)) + sizeof(Value)) + (size_t)m->idxcap * sizeof(int); }
+    case GC_ENV:  { Env *e = (Env *)p; return sizeof(Env) + (e->vars != e->own ? (size_t)e->cap * sizeof(Var) : 0); }
+    case GC_TASK: return sizeof(TaskDef);
+    default:      return h->size;                        /* GC_STR: its length + 1, noted when it was made */
+  }
+}
+#if GC_PAGES
+static void gc_finalize(GCObj *h) {                  /* release what a dead object owns outside its slot */
+  void *p = (void *)(h + 1);
+  if (h->kind == GC_LIST)      free(((SList *)p)->items);
+  else if (h->kind == GC_MAP)  { SMap *m = (SMap *)p; if (!m->shape) { for (int i = 0; i < m->n; i++) free(m->keys[i]); free(m->keys); free(m->vals); } free(m->idx); }   /* a record owns neither key text nor arrays */
+  else if (h->kind == GC_ENV)  { Env *e = (Env *)p; if (e->vars != e->own) free(e->vars); }
+}
+#endif
+GC_NOINLINE static void gc_collect(void) {
   jmp_buf regs; setjmp(regs);               /* spill all callee-saved registers so we can scan them (never longjmp'd) */
-  char marker; char *sp = &marker;          /* current stack top (lowest live address) */
-  size_t count = 0; for (GCObj *h = gc_all; h; h = h->next) count++;
-  gc_setcap = 16; while (gc_setcap < count * 2) gc_setcap *= 2;
-  gc_set = (void **)calloc(gc_setcap, sizeof(void *));
-  for (GCObj *h = gc_all; h; h = h->next) gc_set_put((void *)(h + 1));
-  gc_workn = 0;                                               /* queue all the roots, then drain once */
+  gc_workn = 0; gc_marked = 0;                                /* queue all the roots, then drain once */
   gc_push(global_env); gc_push(cur_file_env);
   for (int i = 0; i < g_nmods; i++) gc_push(g_mods[i].env);
   for (int i = 0; i < ntasks; i++) { gc_push(tasks[i].home); gc_push(tasks[i].file_env); }
   gc_push_value(return_value);
   if (g_have_fail_override) gc_push_value(g_fail_override);
   gc_scan_range((char *)&regs, (char *)&regs + sizeof regs);   /* the spilled registers */
-  char *lo = sp, *hi = gc_stack_bottom;
-  if (lo > hi) { char *t = lo; lo = hi; hi = t; }
-  while ((size_t)lo % sizeof(void *)) lo++;
-  gc_scan_range(lo, hi);                                       /* the whole live C stack */
+  gc_scan_stack();                                             /* the whole live C stack, from below this frame */
   gc_drain();                                                 /* mark everything reachable, iteratively */
+  /* Marking is over, so the set can be emptied and refilled with the survivors as the sweep
+     meets them. It keeps its size (the next stretch of the program will likely make about as
+     many objects as the last one), halving only while the survivors would fill under 1/16 of it. */
+  { size_t cap = gc_setcap; while (cap > 1024 && gc_marked * 32 < cap) cap /= 2;
+    if (cap != gc_setcap) { free(gc_set); gc_set = (void **)calloc(cap, sizeof(void *)); gc_setcap = cap; if (!gc_set) fail(0, "ran out of memory."); }
+    else if (gc_setcap) memset(gc_set, 0, gc_setcap * sizeof(void *)); }   /* with pages the set exists only once a large object was made */
+  while (gc_scope_pool) { GCObj *spare = gc_scope_pool; gc_scope_pool = spare->next; free(spare); }   /* scopes nobody reused since the last sweep */
+  size_t live = 0;                                             /* bytes held by what survives this collection */
+#if GC_PAGES
+  for (int c = 0; c < GC_NCLASS; c++) gc_avail[c] = NULL;      /* the lists of pages with room are rebuilt by this sweep */
+  for (size_t k = 0; k < gc_npages; k++) {                     /* the pages, in the order they were made: memory order within each 1 MB block */
+    GCPage *pg = gc_pagev[k];
+    if (pg->cls < 0) continue;                                 /* already in the pool */
+    unsigned int alive = 0; pg->free = NULL;
+    for (unsigned int i = pg->bump; i-- > 0; ) {               /* highest slot first, so the free list ends up lowest first */
+      GCObj *h = (GCObj *)((char *)pg + GC_PAGE_HDR + (size_t)i * pg->slot);
+      if (h->kind != GC_FREE) {
+        if (h->mark) { h->mark = 0; live += gc_obj_bytes(h); alive++; continue; }
+        gc_finalize(h);
+        if (gc_stress) memset(h + 1, 0xDD, pg->slot - sizeof(GCObj));   /* testing: whoever still uses this object now reads rubbish */
+        h->kind = GC_FREE;
+      }
+      h->next = pg->free; pg->free = h;
+    }
+    if (!alive) { pg->cls = -1; pg->bump = 0; pg->free = NULL; pg->next = gc_pool; gc_pool = pg; }             /* nothing alive: any size may have it */
+    else if (pg->free || pg->bump < pg->nslots) { pg->next = gc_avail[pg->cls]; gc_avail[pg->cls] = pg; }
+  }
+#endif
   GCObj **pp = &gc_all;                                        /* sweep */
   while (*pp) {
     GCObj *h = *pp;
-    if (h->mark) { h->mark = 0; pp = &h->next; continue; }
+    if (h->mark) { h->mark = 0; live += gc_obj_bytes(h); gc_set_put((void *)(h + 1)); pp = &h->next; continue; }
     *pp = h->next;
     void *p = (void *)(h + 1);
     if (h->kind == GC_LIST)      free(((SList *)p)->items);
-    else if (h->kind == GC_MAP)  { SMap *m = (SMap *)p; for (int i = 0; i < m->n; i++) free(m->keys[i]); free(m->keys); free(m->vals); free(m->idx); }
-    else if (h->kind == GC_ENV)  { Env *e = (Env *)p; free(e->vars); }   /* var names are borrowed (permanent AST text), never owned — only the array is ours */
+    else if (h->kind == GC_MAP)  { SMap *m = (SMap *)p; if (!m->shape) { for (int i = 0; i < m->n; i++) free(m->keys[i]); free(m->keys); free(m->vals); } free(m->idx); }   /* a record owns neither key text nor arrays */
+    else if (h->kind == GC_ENV)  { Env *e = (Env *)p; if (e->vars != e->own) free(e->vars);     /* var names are borrowed (permanent AST text), never owned — only a heap array is ours */
+                                   if (GC_POOL_SCOPES) { h->next = gc_scope_pool; gc_scope_pool = h; continue; } }
     free(h);
   }
-  free(gc_set); gc_set = NULL; gc_setcap = 0;
+#if GC_PAGES
+  { size_t big = 0; for (GCObj *h = gc_all; h; h = h->next) big++; gc_nobjs = big; }   /* gc_all and gc_set hold only the large objects now */
+#else
+  gc_nobjs = gc_marked;
+#endif
   gc_bytes = 0;
+  /* Collect again only after NEW memory worth a fixed share (1 / GC_LIVE_DIV) of what survived
+     this time has been allocated (and never sooner than GC_MIN_THRESHOLD). With a fixed threshold, a program holding a
+     lot of live data paid for a full mark + sweep of ALL of it every 4 MB: the cost grew with
+     the square of the data. Letting the threshold follow the live heap makes it linear, and
+     garbage can never exceed half the live data (or 4 MB, whichever is larger). Measured on a
+     2 MB page in the text browser: dividing by 1 was no faster than by 2 and peaked 30% higher. */
+  gc_threshold = live / GC_LIVE_DIV > GC_MIN_THRESHOLD ? live / GC_LIVE_DIV : GC_MIN_THRESHOLD;
 }
 
 #define MAX_DEPTH 6000
 
 static Value eval(Expr *e, Env *env);
 static void exec(Stmt *s, Env *env);
+#define AOT_MAXP 16                                  /* most inputs a compiled task takes */
+static void aot_bind(Stmt **prog, int n, int fileid);   /* compiled tasks: see "compiled tasks" further down */
+static Value aot_enter_call(TaskDef *t, void (*fn)(Value *, Value *, Env *), Value *args, int line);
+static Value call_task_vals(TaskDef *t, Value *argv, int argc, int line);
 static void load_module(const char *name);   /* defined near main(); pulls in another project file */
 static char *module_basename(const char *path);   /* "server" from "modules/server.sprout" */
 static int test_report(void);                 /* prints the test summary + returns exit code */
 static void exec_block(Stmt **list, int n, Env *env) { for (int i = 0; i < n; i++) { exec(list[i], env); if (returning || g_loopctl) return; } }
-/* run a block in its OWN child scope, so `make` inside it doesn't leak out */
-static void exec_scoped(Stmt **list, int n, Env *parent) { Env *be = env_new(parent); exec_block(list, n, be); }
 /* Does this block bind a name in its own scope? Only `make` defines into the current env —
    `set` modifies an existing var, and `when`/`repeat`/`for each`/`try` run their bodies in
    their own child scopes. So a block with no direct `make` needs no scope of its own, and a
    loop can run it straight in the parent env instead of allocating a fresh one every turn.
    (An empty scope is transparent to closures, so this is safe even when the body has lambdas.) */
 static int block_binds_names(Stmt **list, int n) { for (int i = 0; i < n; i++) if (list[i]->kind == S_MAKE) return 1; return 0; }
+/* run a block in its OWN child scope, so `make` inside it doesn't leak out. A block that makes
+   nothing gets no scope at all - the same rule the loops use, applied to every `when` /
+   `otherwise` / `match` / `try` body too. (`when n < 2: give n` used to allocate an environment
+   on every call of a recursive task just to hold nothing.) */
+static void exec_scoped(Stmt **list, int n, Env *parent) {
+  if (!block_binds_names(list, n)) { exec_block(list, n, parent); return; }
+  Env *be = env_new(parent); exec_block(list, n, be);
+}
 
 /* run a task body in a prepared frame (the params are already bound). Shared by the Expr-based
    caller and the Value-based one (which higher-order builtins like map/filter use). */
@@ -1560,6 +1913,12 @@ static void task_arity_check(TaskDef *t, int got, int line) {
 }
 static Value call_task_def(TaskDef *t, Expr *call, Env *env) {
   task_arity_check(t, call->nargs, call->line);
+  if (t->native && !g_learn) {         /* a compiled task: its inputs go into a C array (on the stack, so the collector sees them) */
+    Value a[AOT_MAXP];
+    size_t ti = (size_t)(t - tasks);     /* a compiled task is always an entry of tasks[]; evaluating an input can load a module and move that array */
+    for (int i = 0; i < call->nargs; i++) { a[i] = eval(call->args[i], env); t = &tasks[ti]; if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(a[i], t->ptypes[i], call->line, w); } }
+    return call_task_vals(t, a, call->nargs, call->line);   /* asks t->native again: an input may have loaded a module that switches native tasks off, or turned learn mode on - then the task runs interpreted on these same inputs */
+  }
   Env *frame = env_new(t->home);      /* a task sees its OWN file (privates + publics) + its locals */
   for (int i = 0; i < call->nargs; i++) { Value av = eval(call->args[i], env); if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(av, t->ptypes[i], call->line, w); } env_define(frame, t->params[i], av); }
   for (int i = call->nargs; i < t->nparams; i++) { Value av = eval(t->defaults[i], frame); if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(av, t->ptypes[i], call->line, w); } env_define(frame, t->params[i], av); }   /* fill trailing defaults */
@@ -1578,18 +1937,18 @@ static Value call_method_def(TaskDef *t, Value self, Expr **args, int nargs, Env
   return run_task(t, frame, line);
 }
 /* call a task VALUE with already-evaluated args (used by map/filter/reduce/each) */
-static Value call_task_v(TaskDef *t, Value *argv, int argc, int line) {
-  task_arity_check(t, argc, line);
+static Value call_task_vals(TaskDef *t, Value *argv, int argc, int line) {   /* inputs already counted and type-checked */
+  if (t->native && !g_learn) return aot_enter_call(t, t->native, argv, line);   /* a compiled task (learn mode narrates, so it interprets) */
   Env *frame = env_new(t->home);
-  for (int i = 0; i < argc; i++) { if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(argv[i], t->ptypes[i], line, w); } env_define(frame, t->params[i], argv[i]); }
+  for (int i = 0; i < argc; i++) env_define(frame, t->params[i], argv[i]);
   for (int i = argc; i < t->nparams; i++) { Value av = eval(t->defaults[i], frame); if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(av, t->ptypes[i], line, w); } env_define(frame, t->params[i], av); }   /* fill trailing defaults */
   if (t->owner_type) env_define(frame, "__class__", vstr(t->owner_type));   /* so `super` inside a method finds the defining type's parent */
   return run_task(t, frame, line);
 }
-static Value call_task(Expr *call, Env *env) {
-  TaskDef *t = task_find(call->name);
-  if (!t) failf(call->line, "I don't know a task called '%s'.", call->name);
-  return call_task_def(t, call, env);
+static Value call_task_v(TaskDef *t, Value *argv, int argc, int line) {
+  task_arity_check(t, argc, line);
+  for (int i = 0; i < argc; i++) if (t->ptypes && t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", t->params[i]); check_type(argv[i], t->ptypes[i], line, w); }
+  return call_task_vals(t, argv, argc, line);
 }
 
 /* ---- "did you mean?" suggestions, so errors can teach instead of just scold ---- */
@@ -1623,10 +1982,12 @@ static const char *const BUILTIN_NAMES[] = {
   "ask","now","today","wait","read","write","append","exists","remember","recall","forget",
   "time","time_parts","time_make","time_format","days","hours","minutes",
   "get","json","explore","color",
+  "clock","win_available","win_scale","win_open","win_close","win_size","win_title","win_clear",
+  "win_rect","win_pixel","win_text","win_text_width","win_line_height","win_ascent","win_show","win_send","win_event","win_save",
 };
 static const int NBUILTIN_NAMES = (int)(sizeof BUILTIN_NAMES / sizeof BUILTIN_NAMES[0]);
 static int is_builtin_name(const char *name) {
-  for (int i = 0; i < NBUILTIN_NAMES; i++) if (!strcmp(BUILTIN_NAMES[i], name)) return 1;
+  for (int i = 0; i < NBUILTIN_NAMES; i++) if (STREQ(BUILTIN_NAMES[i], name)) return 1;
   return 0;
 }
 
@@ -1722,9 +2083,20 @@ static char *http_get(const char *url) {
 #ifdef __EMSCRIPTEN__
   (void)url; return NULL;                 /* no network in the browser build (the playground runs sandboxed anyway) */
 #elif defined(_WIN32)
+  /* urlmon.dll is loaded here, on the first download, not as a static import: as an import,
+     Windows loaded it and everything it depends on at every start of the interpreter, which
+     cost each program about 6 ms and 5 MB whether it downloaded anything or not. It is taken
+     from the system folder only. */
+  typedef HRESULT (WINAPI *UrlToFile)(void *, const char *, const char *, DWORD, void *);
+  static UrlToFile url_to_file = NULL;
+  if (!url_to_file) {
+    HMODULE lib = LoadLibraryExA("urlmon.dll", NULL, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+    if (lib) url_to_file = (UrlToFile)(void *)GetProcAddress(lib, "URLDownloadToFileA");
+    if (!url_to_file) return NULL;
+  }
   char tmp[MAX_PATH]; GetTempPathA(MAX_PATH, tmp);
   char file[MAX_PATH + 48]; snprintf(file, sizeof file, "%ssprout_get_%lu.tmp", tmp, (unsigned long)GetCurrentProcessId());
-  if (URLDownloadToFileA(NULL, url, file, 0, NULL) != S_OK) { DeleteFileA(file); return NULL; }
+  if (url_to_file(NULL, url, file, 0, NULL) != S_OK) { DeleteFileA(file); return NULL; }
   char *body = read_whole_file(file);
   DeleteFileA(file);
   return body;
@@ -1935,7 +2307,7 @@ static char *str_replace_all(const char *s, const char *find, const char *repl) 
 
 /* flatten a value into "path = value" lines — the heart of explore() / `sprout api` */
 static void explore_flatten(Value v, const char *prefix, SList *out, int depth) {
-  if (depth > 256) { list_push(out, vstr_take(dup_str("... (too deeply nested)"))); return; }
+  if (depth > 256) { list_push(out, vstr("... (too deeply nested)")); return; }
   if (v.type == V_MAP && v.map && v.map->n > 0) {
     for (int i = 0; i < v.map->n; i++) {
       const char *k = v.map->keys[i];
@@ -2004,7 +2376,8 @@ static int builtin_blocked(const char *name) {
   static const char *const b[] = { "read", "write", "append", "exists",        /* filesystem */
                                    "remember", "recall", "forget",             /* on-disk store */
                                    "get", "explore",                           /* network */
-                                   "env" };                                    /* host environment (may hold secrets) */
+                                   "env",                                      /* host environment (may hold secrets) */
+                                   "win_open", "win_save" };                   /* a window on the screen, a picture file */
   for (size_t i = 0; i < sizeof b / sizeof *b; i++) if (!strcmp(name, b[i])) return 1;
   return 0;
 }
@@ -2228,6 +2601,20 @@ static int re_search(RENode *root, const char *text, int from, int tlen, RECaps 
   return 0;
 }
 
+/* Every builtin has a number. A call site looks its number up by name once (Expr.bid) and
+   remembers it; call_builtin_vals then compares numbers. (It used to compare the name against
+   up to ninety names on every call: about 15 % of a text-heavy program's time.) */
+enum { BI_NONE = 0, BI_range, BI_length, BI_add, BI_keys, BI_contains, BI_first, BI_last, BI_remove, BI_insert, BI_sort, BI_sort_by, BI_reverse, BI_index_of, BI_values, BI_copy, BI_kind_of, BI_is_a, BI_map, BI_filter, BI_reduce, BI_group_by, BI_min_by, BI_max_by, BI_partition, BI_chunk, BI_sum, BI_count, BI_unique, BI_zip, BI_flatten, BI_slice, BI_pad_start, BI_pad_end, BI_words, BI_lines, BI_title, BI_seed, BI_pow, BI_starts_with, BI_ends_with, BI_abs, BI_round, BI_clamp, BI_sign, BI_format, BI_floor, BI_ceil, BI_sqrt, BI_sin, BI_cos, BI_tan, BI_exp, BI_log, BI_pi, BI_args, BI_exit, BI_env, BI_matches, BI_find, BI_find_all, BI_captures, BI_min, BI_max, BI_random, BI_number, BI_is_number, BI_code, BI_char, BI_upper, BI_lower, BI_trim, BI_replace, BI_split, BI_join, BI_ask, BI_now, BI_today, BI_time, BI_days, BI_hours, BI_minutes, BI_time_parts, BI_time_make, BI_time_format, BI_wait, BI_read, BI_write, BI_append, BI_exists, BI_remember, BI_recall, BI_forget, BI_get, BI_json, BI_run, BI_explore, BI_color, BI_clock, BI_win_available, BI_win_scale, BI_win_open, BI_win_close, BI_win_size, BI_win_title, BI_win_clear, BI_win_rect, BI_win_pixel, BI_win_text, BI_win_text_width, BI_win_line_height, BI_win_ascent, BI_win_show, BI_win_send, BI_win_event, BI_win_save };
+static const char *const BI_NAMES[] = { "", "range", "length", "add", "keys", "contains", "first", "last", "remove", "insert", "sort", "sort_by", "reverse", "index_of", "values", "copy", "kind_of", "is_a", "map", "filter", "reduce", "group_by", "min_by", "max_by", "partition", "chunk", "sum", "count", "unique", "zip", "flatten", "slice", "pad_start", "pad_end", "words", "lines", "title", "seed", "pow", "starts_with", "ends_with", "abs", "round", "clamp", "sign", "format", "floor", "ceil", "sqrt", "sin", "cos", "tan", "exp", "log", "pi", "args", "exit", "env", "matches", "find", "find_all", "captures", "min", "max", "random", "number", "is_number", "code", "char", "upper", "lower", "trim", "replace", "split", "join", "ask", "now", "today", "time", "days", "hours", "minutes", "time_parts", "time_make", "time_format", "wait", "read", "write", "append", "exists", "remember", "recall", "forget", "get", "json", "run", "explore", "color", "clock", "win_available", "win_scale", "win_open", "win_close", "win_size", "win_title", "win_clear", "win_rect", "win_pixel", "win_text", "win_text_width", "win_line_height", "win_ascent", "win_show", "win_send", "win_event", "win_save" };
+static const unsigned char BI_LISTED[] = { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };   /* 1: the name is in BUILTIN_NAMES */
+static int builtin_id(const char *name) {             /* the number of a builtin, or -1 */
+  for (int i = 1; i < (int)(sizeof BI_NAMES / sizeof BI_NAMES[0]); i++) if (STREQ(BI_NAMES[i], name)) return i;
+  return -1;
+}
+static int expr_bid(Expr *e) { if (!e->bid) e->bid = builtin_id(e->name); return e->bid; }
+static int expr_is_builtin(Expr *e) { int b = expr_bid(e); return b > 0 && BI_LISTED[b]; }   /* what is_builtin_name(e->name) answers, remembered on the call site */
+static Value win_builtin(int bid, Expr *call, int n, Value *a);   /* clock and the window builtins: near the end of this file */
+static Value call_builtin_vals(Expr *call, Value *a);
 static Value call_builtin(Expr *call, Env *env) {
   const char *name = call->name;
   int n = call->nargs;
@@ -2236,8 +2623,16 @@ static Value call_builtin(Expr *call, Env *env) {
   if (n > 16) fail(call->line, "that's too many inputs for a builtin.");
   Value a[16];
   for (int i = 0; i < n; i++) a[i] = eval(call->args[i], env);
+  return call_builtin_vals(call, a);
+}
+/* the builtins themselves, on inputs that are already evaluated (compiled tasks call this directly) */
+static Value call_builtin_vals(Expr *call, Value *a) {
+  const char *name = call->name;
+  int n = call->nargs;
+  int bid = call->bid;                                /* this call site's builtin number: looked up by name once, then remembered */
+  if (!bid) { bid = builtin_id(name); call->bid = bid; }
 
-  if (!strcmp(name, "range")) {
+  if ((bid == BI_range)) {
     if (n != 1 && n != 2) arity_error(call->line, "range", "1 or 2 numbers, like range(5) or range(2, 8)", n);
     want_num(call->line, "range", 1, a[0], "range(5)  or  range(2, 8)");
     if (n == 2) want_num(call->line, "range", 2, a[1], "range(2, 8)");
@@ -2248,46 +2643,46 @@ static Value call_builtin(Expr *call, Env *env) {
     for (long long i = start; i < end; i++) list_push(l, vnum((double)i));
     return vlist(l);
   }
-  if (!strcmp(name, "length")) {
+  if ((bid == BI_length)) {
     if (n != 1) arity_error(call->line, "length", "one thing (a list, a map, or text), like length(items)", n);
     if (a[0].type == V_LIST) return vnum(a[0].list ? a[0].list->n : 0);
     if (a[0].type == V_MAP)  return vnum(a[0].map ? a[0].map->n : 0);
-    if (a[0].type == V_STR)  { const char *p = a[0].str ? a[0].str : ""; long long c = 0; for (int i = 0; p[i]; i += utf8_clen((unsigned char)p[i])) c++; return vnum((double)c); }
+    if (a[0].type == V_STR)  { const char *p = a[0].str ? a[0].str : ""; long long c = 0; for (int i = 0; p[i]; i += utf8_step(p + i)) c++; return vnum((double)c); }
     arg_error(call->line, "length", 1, "a list, a map, or text", a[0], "length(items)");
   }
-  if (!strcmp(name, "add")) {
+  if ((bid == BI_add)) {
     if (n != 2) arity_error(call->line, "add", "a list and a value, like add(things, 5)", n);
     want_list(call->line, "add", 1, a[0], "add(things, 5)");
     list_push(a[0].list, a[1]);
     return vnone();
   }
-  if (!strcmp(name, "keys")) {
+  if ((bid == BI_keys)) {
     if (n != 1) arity_error(call->line, "keys", "one map, like keys(person)", n);
     want_map(call->line, "keys", 1, a[0], "keys(person)");
     SList *l = list_new();
-    for (int i = 0; a[0].map && i < a[0].map->n; i++) list_push(l, vstr_take(dup_str(a[0].map->keys[i])));
+    for (int i = 0; a[0].map && i < a[0].map->n; i++) list_push(l, vstr(a[0].map->keys[i]));
     return vlist(l);
   }
-  if (!strcmp(name, "contains")) {
+  if ((bid == BI_contains)) {
     if (n != 2) arity_error(call->line, "contains", "a collection and a value, like contains(items, x)", n);
     if (a[0].type == V_LIST) { for (int i = 0; a[0].list && i < a[0].list->n; i++) if (values_equal(a[0].list->items[i], a[1])) return vbool(1); return vbool(0); }
     if (a[0].type == V_MAP)  return vbool(a[1].type == V_STR && a[0].map && map_index(a[0].map, a[1].str) >= 0);
     if (a[0].type == V_STR && a[1].type == V_STR) return vbool(strstr(a[0].str ? a[0].str : "", a[1].str ? a[1].str : "") != NULL);
     arg_error(call->line, "contains", 1, "a list, a map, or text", a[0], "contains(items, x)");
   }
-  if (!strcmp(name, "first")) {
+  if ((bid == BI_first)) {
     if (n != 1) arity_error(call->line, "first", "one list, like first(items)", n);
     want_list(call->line, "first", 1, a[0], "first(items)");
     if (!a[0].list || a[0].list->n == 0) fail(call->line, "first() needs a list with at least one item (this list is empty).");
     return a[0].list->items[0];
   }
-  if (!strcmp(name, "last")) {
+  if ((bid == BI_last)) {
     if (n != 1) arity_error(call->line, "last", "one list, like last(items)", n);
     want_list(call->line, "last", 1, a[0], "last(items)");
     if (!a[0].list || a[0].list->n == 0) fail(call->line, "last() needs a list with at least one item (this list is empty).");
     return a[0].list->items[a[0].list->n - 1];
   }
-  if (!strcmp(name, "remove")) {
+  if ((bid == BI_remove)) {
     if (n != 2) arity_error(call->line, "remove", "a list + a position, or a map + a key", n);
     if (a[0].type == V_LIST) {
       if (!a[0].list) fail(call->line, "remove's first input must be a list.");
@@ -2305,6 +2700,7 @@ static Value call_builtin(Expr *call, Env *env) {
       int i = map_index(a[0].map, a[1].str);
       if (i < 0) return vnone();
       Value gone = a[0].map->vals[i];
+      map_own(a[0].map);                              /* a record owns no key text: make it an ordinary map before taking a key out */
       free(a[0].map->keys[i]);
       for (int k = i; k < a[0].map->n - 1; k++) { a[0].map->keys[k] = a[0].map->keys[k + 1]; a[0].map->vals[k] = a[0].map->vals[k + 1]; }
       a[0].map->n--;
@@ -2313,7 +2709,7 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     arg_error(call->line, "remove", 1, "a list or a map", a[0], "remove(items, 0)  or  remove(person, \"name\")");
   }
-  if (!strcmp(name, "insert")) {
+  if ((bid == BI_insert)) {
     if (n != 3) arity_error(call->line, "insert", "a list, a position, and a value, like insert(items, 0, x)", n);
     want_list(call->line, "insert", 1, a[0], "insert(items, 0, x)");
     if (a[1].type != V_NUM || a[1].num != (double)(long long)a[1].num) arg_error(call->line, "insert", 2, "a whole-number position", a[1], "insert(items, 0, x)");
@@ -2324,7 +2720,7 @@ static Value call_builtin(Expr *call, Env *env) {
     a[0].list->items[i] = a[2];
     return vnone();
   }
-  if (!strcmp(name, "sort")) {
+  if ((bid == BI_sort)) {
     if (n != 1) arity_error(call->line, "sort", "one list, like sort(items)", n);
     want_list(call->line, "sort", 1, a[0], "sort(items)");
     SList *l = a[0].list;
@@ -2336,7 +2732,7 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     return a[0];                                     /* sorted in place; returned so show sort(xs) works */
   }
-  if (!strcmp(name, "sort_by")) {                    /* sort a list by the value a task gives for each item */
+  if ((bid == BI_sort_by)) {                    /* sort a list by the value a task gives for each item */
     if (n != 2) arity_error(call->line, "sort_by", "a list and a task, like sort_by(people, get_score)", n);
     want_list(call->line, "sort_by", 1, a[0], "sort_by(people, get_score)");
     want_task(call->line, "sort_by", 2, a[1], "sort_by(people, get_score)");
@@ -2365,14 +2761,14 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     return a[0];                                     /* sorted in place (ascending); use reverse() for descending */
   }
-  if (!strcmp(name, "reverse")) {
+  if ((bid == BI_reverse)) {
     if (n != 1) arity_error(call->line, "reverse", "one list, like reverse(items)", n);
     want_list(call->line, "reverse", 1, a[0], "reverse(items)");
     SList *l = a[0].list;
     for (int i = 0, j = l->n - 1; i < j; i++, j--) { Value t = l->items[i]; l->items[i] = l->items[j]; l->items[j] = t; }
     return a[0];
   }
-  if (!strcmp(name, "index_of")) {
+  if ((bid == BI_index_of)) {
     if (n != 2) arity_error(call->line, "index_of", "a list + a value, or text + a piece of text", n);
     if (a[0].type == V_LIST) { for (int i = 0; a[0].list && i < a[0].list->n; i++) if (values_equal(a[0].list->items[i], a[1])) return vnum(i); return vnone(); }
     if (a[0].type == V_STR && a[1].type == V_STR) {
@@ -2384,21 +2780,21 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     arg_error(call->line, "index_of", 1, "a list, or text (with text)", a[0], "index_of(items, x)  or  index_of(\"hello\", \"ll\")");
   }
-  if (!strcmp(name, "values")) {
+  if ((bid == BI_values)) {
     if (n != 1) arity_error(call->line, "values", "one map, like values(person)", n);
     want_map(call->line, "values", 1, a[0], "values(person)");
     SList *l = list_new();
     for (int i = 0; a[0].map && i < a[0].map->n; i++) list_push(l, a[0].map->vals[i]);
     return vlist(l);
   }
-  if (!strcmp(name, "copy")) { if (n != 1) arity_error(call->line, "copy", "one value, like copy(items)", n); return deep_copy(a[0]); }
-  if (!strcmp(name, "kind_of")) {   /* a simple, switchable type tag for beginners: when kind_of(x) == "number": ... */
+  if ((bid == BI_copy)) { if (n != 1) arity_error(call->line, "copy", "one value, like copy(items)", n); return deep_copy(a[0]); }
+  if ((bid == BI_kind_of)) {   /* a simple, switchable type tag for beginners: when kind_of(x) == "number": ... */
     if (n != 1) arity_error(call->line, "kind_of", "one value, like kind_of(x)", n);
     const char *k = "nothing";
     switch (a[0].type) { case V_NUM: k="number"; break; case V_STR: k="text"; break; case V_BOOL: k="yes-no"; break; case V_LIST: k="list"; break; case V_MAP: k=(a[0].map && a[0].map->classname) ? a[0].map->classname : "map"; break; case V_TASK: k="task"; break; default: k="nothing"; }
-    return vstr_take(dup_str(k));
+    return vstr(k);
   }
-  if (!strcmp(name, "is_a")) {   /* is this object that type, or a descendant of it? (like Java's instanceof) */
+  if ((bid == BI_is_a)) {   /* is this object that type, or a descendant of it? (like Java's instanceof) */
     if (n != 2) arity_error(call->line, "is_a", "a value and a type name, like is_a(d, \"Animal\")", n);
     want_str(call->line, "is_a", 2, a[1], "is_a(d, \"Animal\")");
     if (a[0].type != V_MAP || !a[0].map || !a[0].map->classname) return vbool(0);
@@ -2406,7 +2802,7 @@ static Value call_builtin(Expr *call, Env *env) {
     return vbool(t && (type_is_a(t, want) || type_does(t, want)));   /* true for the type, an ancestor, OR an interface it does */
   }
   /* ---- higher-order: run a task over a list (the "easy data" trio + each) ---- */
-  if (!strcmp(name, "map")) {
+  if ((bid == BI_map)) {
     if (n != 2) arity_error(call->line, "map", "a list and a task, like map(names, shout)", n);
     want_list(call->line, "map", 1, a[0], "map(names, shout)");
     want_task(call->line, "map", 2, a[1], "map(names, shout)");
@@ -2414,7 +2810,7 @@ static Value call_builtin(Expr *call, Env *env) {
     for (int i = 0; i < len; i++) { Value arg = a[0].list->items[i]; list_push(out, call_task_v(a[1].task, &arg, 1, call->line)); }
     return vlist(out);
   }
-  if (!strcmp(name, "filter")) {
+  if ((bid == BI_filter)) {
     if (n != 2) arity_error(call->line, "filter", "a list and a task that gives yes/no, like filter(nums, is_even)", n);
     want_list(call->line, "filter", 1, a[0], "filter(nums, is_even)");
     want_task(call->line, "filter", 2, a[1], "filter(nums, is_even)");
@@ -2422,7 +2818,7 @@ static Value call_builtin(Expr *call, Env *env) {
     for (int i = 0; i < len; i++) { Value item = a[0].list->items[i]; if (is_truthy(call_task_v(a[1].task, &item, 1, call->line))) list_push(out, item); }
     return vlist(out);
   }
-  if (!strcmp(name, "reduce")) {
+  if ((bid == BI_reduce)) {
     if (n != 3) arity_error(call->line, "reduce", "a list, a task taking (total, item), and a start value, like reduce(nums, add_up, 0)", n);
     want_list(call->line, "reduce", 1, a[0], "reduce(nums, add_up, 0)");
     want_task(call->line, "reduce", 2, a[1], "reduce(nums, add_up, 0)");
@@ -2430,7 +2826,7 @@ static Value call_builtin(Expr *call, Env *env) {
     for (int i = 0; i < len; i++) { Value two[2] = { acc, a[0].list->items[i] }; acc = call_task_v(a[1].task, two, 2, call->line); }
     return acc;
   }
-  if (!strcmp(name, "group_by")) {   /* group items into a map; the task gives each item's key (used as text) */
+  if ((bid == BI_group_by)) {   /* group items into a map; the task gives each item's key (used as text) */
     if (n != 2) arity_error(call->line, "group_by", "a list and a task that gives each item's key, like group_by(people, get_city)", n);
     want_list(call->line, "group_by", 1, a[0], "group_by(people, get_city)");
     want_task(call->line, "group_by", 2, a[1], "group_by(people, get_city)");
@@ -2445,7 +2841,7 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     return vmap(m);
   }
-  if (!strcmp(name, "min_by") || !strcmp(name, "max_by")) {   /* the item whose key (from the task) is smallest / largest */
+  if ((bid == BI_min_by) || (bid == BI_max_by)) {   /* the item whose key (from the task) is smallest / largest */
     int wantmax = (name[1] == 'a');
     if (n != 2) arity_error(call->line, name, "a list and a task that gives a key, like min_by(people, get_age)", n);
     want_list(call->line, name, 1, a[0], "min_by(people, get_age)");
@@ -2462,7 +2858,7 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     return best;
   }
-  if (!strcmp(name, "partition")) {   /* split a list into [matches, rest] by a yes/no task */
+  if ((bid == BI_partition)) {   /* split a list into [matches, rest] by a yes/no task */
     if (n != 2) arity_error(call->line, "partition", "a list and a task that gives yes/no, like partition(nums, is_even)", n);
     want_list(call->line, "partition", 1, a[0], "partition(nums, is_even)");
     want_task(call->line, "partition", 2, a[1], "partition(nums, is_even)");
@@ -2471,7 +2867,7 @@ static Value call_builtin(Expr *call, Env *env) {
     SList *pair = list_new(); list_push(pair, vlist(yes)); list_push(pair, vlist(no));
     return vlist(pair);
   }
-  if (!strcmp(name, "chunk")) {   /* split a list into pieces of at most `size` items */
+  if ((bid == BI_chunk)) {   /* split a list into pieces of at most `size` items */
     if (n != 2) arity_error(call->line, "chunk", "a list and a size, like chunk(items, 3)", n);
     want_list(call->line, "chunk", 1, a[0], "chunk(items, 3)");
     want_num(call->line, "chunk", 2, a[1], "chunk(items, 3)");
@@ -2482,27 +2878,27 @@ static Value call_builtin(Expr *call, Env *env) {
     return vlist(out);
   }
   /* ---- collection batteries ---- */
-  if (!strcmp(name, "sum")) {
+  if ((bid == BI_sum)) {
     if (n != 1) arity_error(call->line, "sum", "one list of numbers, like sum([1, 2, 3])", n);
     want_list(call->line, "sum", 1, a[0], "sum([1, 2, 3])");
     double s = 0;
     for (int i = 0; a[0].list && i < a[0].list->n; i++) { if (a[0].list->items[i].type != V_NUM) { char m[240], d[96]; val_describe(a[0].list->items[i], d, sizeof d); if (a[0].list->items[i].type == V_NONE) snprintf(m, sizeof m, "sum needs every item to be a number, but item %d is nothing \xE2\x80\x94 a 'nothing' here usually means a map key that doesn't exist (a typo?) or a value that was never set.", i + 1); else snprintf(m, sizeof m, "sum needs every item to be a number, but item %d is %s.", i + 1, d); fail_kind(call->line, "type", m); } s += a[0].list->items[i].num; }
     return vnum(s);
   }
-  if (!strcmp(name, "count")) {
+  if ((bid == BI_count)) {
     if (n != 2) arity_error(call->line, "count", "a list + a value, or text + a piece of text", n);
     if (a[0].type == V_LIST) { int c = 0; for (int i = 0; a[0].list && i < a[0].list->n; i++) if (values_equal(a[0].list->items[i], a[1])) c++; return vnum(c); }
     if (a[0].type == V_STR && a[1].type == V_STR) { const char *h = a[0].str ? a[0].str : "", *ndl = a[1].str ? a[1].str : ""; if (!*ndl) return vnum(0); int c = 0; const char *p = h; while ((p = strstr(p, ndl))) { c++; p += strlen(ndl); } return vnum(c); }
     arg_error(call->line, "count", 1, "a list, or text (with text)", a[0], "count(items, x)  or  count(\"banana\", \"a\")");
   }
-  if (!strcmp(name, "unique")) {
+  if ((bid == BI_unique)) {
     if (n != 1) arity_error(call->line, "unique", "one list, like unique(items)", n);
     want_list(call->line, "unique", 1, a[0], "unique(items)");
     SList *out = list_new();
     for (int i = 0; a[0].list && i < a[0].list->n; i++) { int dup = 0; for (int j = 0; j < out->n; j++) if (values_equal(out->items[j], a[0].list->items[i])) { dup = 1; break; } if (!dup) list_push(out, a[0].list->items[i]); }
     return vlist(out);
   }
-  if (!strcmp(name, "zip")) {
+  if ((bid == BI_zip)) {
     if (n != 2) arity_error(call->line, "zip", "two lists, like zip(names, scores)", n);
     want_list(call->line, "zip", 1, a[0], "zip(names, scores)");
     want_list(call->line, "zip", 2, a[1], "zip(names, scores)");
@@ -2510,14 +2906,14 @@ static Value call_builtin(Expr *call, Env *env) {
     for (int i = 0; i < m; i++) { SList *pair = list_new(); list_push(pair, a[0].list->items[i]); list_push(pair, a[1].list->items[i]); list_push(out, vlist(pair)); }
     return vlist(out);
   }
-  if (!strcmp(name, "flatten")) {   /* one level deep */
+  if ((bid == BI_flatten)) {   /* one level deep */
     if (n != 1) arity_error(call->line, "flatten", "one list, like flatten(nested)", n);
     want_list(call->line, "flatten", 1, a[0], "flatten(nested)");
     SList *out = list_new();
     for (int i = 0; a[0].list && i < a[0].list->n; i++) { Value it = a[0].list->items[i]; if (it.type == V_LIST) { for (int j = 0; it.list && j < it.list->n; j++) list_push(out, it.list->items[j]); } else list_push(out, it); }
     return vlist(out);
   }
-  if (!strcmp(name, "slice")) {     /* start inclusive, end exclusive (like other languages); clamped */
+  if ((bid == BI_slice)) {     /* start inclusive, end exclusive (like other languages); clamped */
     if (n != 3) arity_error(call->line, "slice", "a list-or-text and two positions, like slice(xs, 1, 3)", n);
     want_num(call->line, "slice", 2, a[1], "slice(xs, 1, 3)");
     want_num(call->line, "slice", 3, a[2], "slice(xs, 1, 3)");
@@ -2541,7 +2937,7 @@ static Value call_builtin(Expr *call, Env *env) {
     arg_error(call->line, "slice", 1, "a list or text", a[0], "slice(items, 1, 3)");
   }
   /* ---- text batteries ---- */
-  if (!strcmp(name, "pad_start") || !strcmp(name, "pad_end")) {   /* pad text to a width with a fill (default space) */
+  if ((bid == BI_pad_start) || (bid == BI_pad_end)) {   /* pad text to a width with a fill (default space) */
     if (n<2 || n>3) arity_error(call->line, name, "text, a width, and an optional fill: pad_start(\"7\", 3, \"0\")", n);
     want_num(call->line, name, 2, a[1], "pad_start(\"7\", 3, \"0\")");
     if (n==3) want_str(call->line, name, 3, a[2], "pad_start(\"7\", 3, \"0\")");
@@ -2555,38 +2951,38 @@ static Value call_builtin(Expr *call, Env *env) {
     else { memcpy(out,s,(size_t)slen); b=slen; for (int k=0;k<padn;k++) out[b++]=fill[k%flen]; }
     out[b]=0; Value rv = vstr_take(out); free(owned); return rv;
   }
-  if (!strcmp(name, "words")) {
+  if ((bid == BI_words)) {
     want_one_str(call->line, "words", n, a, "words(sentence)");
     const char *p = a[0].str ? a[0].str : ""; SList *out = list_new();
     while (*p) {
       while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
       if (!*p) break;
       const char *st = p; while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-      int ln = (int)(p - st); char *w = (char *)malloc(ln + 1); memcpy(w, st, ln); w[ln] = 0; list_push(out, vstr_take(w));
+      int ln = (int)(p - st); list_push(out, vstr_n(st, (size_t)ln));
     }
     return vlist(out);
   }
-  if (!strcmp(name, "lines")) {     /* split on newlines; a trailing newline does not add an empty line; "" -> [] */
+  if ((bid == BI_lines)) {     /* split on newlines; a trailing newline does not add an empty line; "" -> [] */
     want_one_str(call->line, "lines", n, a, "lines(text)");
     const char *p = a[0].str ? a[0].str : ""; SList *out = list_new();
     if (*p) { const char *st = p; for (;;) {
-        if (*p == '\n' || *p == 0) { int ln = (int)(p - st); if (ln > 0 && st[ln - 1] == '\r') ln--; char *w = (char *)malloc(ln + 1); memcpy(w, st, ln); w[ln] = 0; list_push(out, vstr_take(w)); if (!*p) break; p++; st = p; if (!*p) break; }
+        if (*p == '\n' || *p == 0) { int ln = (int)(p - st); if (ln > 0 && st[ln - 1] == '\r') ln--; list_push(out, vstr_n(st, (size_t)ln)); if (!*p) break; p++; st = p; if (!*p) break; }
         else p++;
     } }
     return vlist(out);
   }
-  if (!strcmp(name, "title")) {     /* Title Case: first letter of each word upper, rest lower (ASCII, like upper/lower) */
+  if ((bid == BI_title)) {     /* Title Case: first letter of each word upper, rest lower (ASCII, like upper/lower) */
     want_one_str(call->line, "title", n, a, "title(name)");
     const char *p = a[0].str ? a[0].str : ""; size_t ln = strlen(p); char *out = (char *)malloc(ln + 1); int at_start = 1;
     for (size_t i = 0; i < ln; i++) { char c = p[i]; if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { out[i] = c; at_start = 1; } else { out[i] = at_start ? (char)toupper((unsigned char)c) : (char)tolower((unsigned char)c); at_start = 0; } }
     out[ln] = 0; return vstr_take(out);
   }
-  if (!strcmp(name, "seed")) {      /* make random() reproducible */
+  if ((bid == BI_seed)) {      /* make random() reproducible */
     want_one_num(call->line, "seed", n, a, "seed(42)");
     srand((unsigned)a[0].num);
     return vnone();
   }
-  if (!strcmp(name, "pow")) {
+  if ((bid == BI_pow)) {
     if (n != 2) arity_error(call->line, "pow", "two numbers, like pow(2, 10)", n);
     want_num(call->line, "pow", 1, a[0], "pow(2, 10)");
     want_num(call->line, "pow", 2, a[1], "pow(2, 10)");
@@ -2594,11 +2990,11 @@ static Value call_builtin(Expr *call, Env *env) {
     if (!isfinite(r)) fail_kind(call->line, "math", "pow can't compute that (a negative base with a fractional power, a zero base with a negative power, or a result too large to hold).");
     return vnum(r);
   }
-  if (!strcmp(name, "starts_with")) { if (n != 2) arity_error(call->line, "starts_with", "two pieces of text, like starts_with(name, \"Dr\")", n); want_str(call->line, "starts_with", 1, a[0], "starts_with(name, \"Dr\")"); want_str(call->line, "starts_with", 2, a[1], "starts_with(name, \"Dr\")"); const char *h = a[0].str ? a[0].str : "", *p = a[1].str ? a[1].str : ""; return vbool(strncmp(h, p, strlen(p)) == 0); }
-  if (!strcmp(name, "ends_with"))   { if (n != 2) arity_error(call->line, "ends_with", "two pieces of text, like ends_with(file, \".txt\")", n); want_str(call->line, "ends_with", 1, a[0], "ends_with(file, \".txt\")"); want_str(call->line, "ends_with", 2, a[1], "ends_with(file, \".txt\")");   const char *h = a[0].str ? a[0].str : "", *p = a[1].str ? a[1].str : ""; size_t hl = strlen(h), pl = strlen(p); return vbool(pl <= hl && strcmp(h + hl - pl, p) == 0); }
+  if ((bid == BI_starts_with)) { if (n != 2) arity_error(call->line, "starts_with", "two pieces of text, like starts_with(name, \"Dr\")", n); want_str(call->line, "starts_with", 1, a[0], "starts_with(name, \"Dr\")"); want_str(call->line, "starts_with", 2, a[1], "starts_with(name, \"Dr\")"); const char *h = a[0].str ? a[0].str : "", *p = a[1].str ? a[1].str : ""; return vbool(strncmp(h, p, strlen(p)) == 0); }
+  if ((bid == BI_ends_with))   { if (n != 2) arity_error(call->line, "ends_with", "two pieces of text, like ends_with(file, \".txt\")", n); want_str(call->line, "ends_with", 1, a[0], "ends_with(file, \".txt\")"); want_str(call->line, "ends_with", 2, a[1], "ends_with(file, \".txt\")");   const char *h = a[0].str ? a[0].str : "", *p = a[1].str ? a[1].str : ""; size_t hl = strlen(h), pl = strlen(p); return vbool(pl <= hl && strcmp(h + hl - pl, p) == 0); }
   /* ---- numbers ---- */
-  if (!strcmp(name, "abs"))   { want_one_num(call->line,"abs",n,a,"abs(x)");   return vnum(fabs(a[0].num)); }
-  if (!strcmp(name, "round")) {
+  if ((bid == BI_abs))   { want_one_num(call->line,"abs",n,a,"abs(x)");   return vnum(fabs(a[0].num)); }
+  if ((bid == BI_round)) {
     if (n<1||n>2) arity_error(call->line,"round","a number and optionally decimal places, like round(3.14159, 2)",n);
     want_num(call->line,"round",1,a[0],"round(3.14159, 2)");
     if (n==2) want_num(call->line,"round",2,a[1],"round(3.14159, 2)");
@@ -2607,24 +3003,24 @@ static Value call_builtin(Expr *call, Env *env) {
     double r = round(a[0].num * m) / m;
     return vnum(isfinite(r) ? r : a[0].num);                      /* absurd precision (m overflows/underflows) -> a no-op, never nan */
   }
-  if (!strcmp(name, "clamp")) { if(n!=3) arity_error(call->line,"clamp","three numbers: clamp(x, low, high)",n); want_num(call->line,"clamp",1,a[0],"clamp(x, 0, 100)"); want_num(call->line,"clamp",2,a[1],"clamp(x, 0, 100)"); want_num(call->line,"clamp",3,a[2],"clamp(x, 0, 100)"); double x=a[0].num,lo=a[1].num,hi=a[2].num; return vnum(x<lo?lo:(x>hi?hi:x)); }
-  if (!strcmp(name, "sign"))  { want_one_num(call->line,"sign",n,a,"sign(x)"); double x=a[0].num; return vnum(x>0?1:(x<0?-1:0)); }
-  if (!strcmp(name, "format")) {   /* a number as text with EXACTLY N decimal places: format(159.6, 2) -> "159.60" (for money/columns) */
+  if ((bid == BI_clamp)) { if(n!=3) arity_error(call->line,"clamp","three numbers: clamp(x, low, high)",n); want_num(call->line,"clamp",1,a[0],"clamp(x, 0, 100)"); want_num(call->line,"clamp",2,a[1],"clamp(x, 0, 100)"); want_num(call->line,"clamp",3,a[2],"clamp(x, 0, 100)"); double x=a[0].num,lo=a[1].num,hi=a[2].num; return vnum(x<lo?lo:(x>hi?hi:x)); }
+  if ((bid == BI_sign))  { want_one_num(call->line,"sign",n,a,"sign(x)"); double x=a[0].num; return vnum(x>0?1:(x<0?-1:0)); }
+  if ((bid == BI_format)) {   /* a number as text with EXACTLY N decimal places: format(159.6, 2) -> "159.60" (for money/columns) */
     if (n!=2) arity_error(call->line,"format","a number and decimal places, like format(3.14159, 2)",n);
     want_num(call->line,"format",1,a[0],"format(3.14159, 2)");
     want_num(call->line,"format",2,a[1],"format(3.14159, 2)");
     if (a[1].num < 0 || a[1].num != floor(a[1].num) || a[1].num > 30) fail_kind(call->line,"value","format's decimal places must be a whole number from 0 to 30.");
     char buf[400]; snprintf(buf, sizeof buf, "%.*f", (int)a[1].num, a[0].num);
-    return vstr_take(dup_str(buf));
+    return vstr(buf);
   }
-  if (!strcmp(name, "floor")) { want_one_num(call->line,"floor",n,a,"floor(x)"); return vnum(floor(a[0].num)); }
-  if (!strcmp(name, "ceil"))  { want_one_num(call->line,"ceil",n,a,"ceil(x)");  return vnum(ceil(a[0].num)); }
-  if (!strcmp(name, "sqrt"))  { want_one_num(call->line,"sqrt",n,a,"sqrt(x)"); if (a[0].num<0) fail_kind(call->line,"math","sqrt can't take a negative number."); return vnum(sqrt(a[0].num)); }
-  if (!strcmp(name, "sin"))   { want_one_num(call->line,"sin",n,a,"sin(radians)");  return vnum(sin(a[0].num)); }
-  if (!strcmp(name, "cos"))   { want_one_num(call->line,"cos",n,a,"cos(radians)");  return vnum(cos(a[0].num)); }
-  if (!strcmp(name, "tan"))   { want_one_num(call->line,"tan",n,a,"tan(radians)");  return vnum(tan(a[0].num)); }
-  if (!strcmp(name, "exp"))   { want_one_num(call->line,"exp",n,a,"exp(x)"); double r=exp(a[0].num); if(!isfinite(r)) fail_kind(call->line,"math","exp overflowed — that result is too big to hold."); return vnum(r); }
-  if (!strcmp(name, "log"))   {   /* natural log; log(x, base) for any base */
+  if ((bid == BI_floor)) { want_one_num(call->line,"floor",n,a,"floor(x)"); return vnum(floor(a[0].num)); }
+  if ((bid == BI_ceil))  { want_one_num(call->line,"ceil",n,a,"ceil(x)");  return vnum(ceil(a[0].num)); }
+  if ((bid == BI_sqrt))  { want_one_num(call->line,"sqrt",n,a,"sqrt(x)"); if (a[0].num<0) fail_kind(call->line,"math","sqrt can't take a negative number."); return vnum(sqrt(a[0].num)); }
+  if ((bid == BI_sin))   { want_one_num(call->line,"sin",n,a,"sin(radians)");  return vnum(sin(a[0].num)); }
+  if ((bid == BI_cos))   { want_one_num(call->line,"cos",n,a,"cos(radians)");  return vnum(cos(a[0].num)); }
+  if ((bid == BI_tan))   { want_one_num(call->line,"tan",n,a,"tan(radians)");  return vnum(tan(a[0].num)); }
+  if ((bid == BI_exp))   { want_one_num(call->line,"exp",n,a,"exp(x)"); double r=exp(a[0].num); if(!isfinite(r)) fail_kind(call->line,"math","exp overflowed — that result is too big to hold."); return vnum(r); }
+  if ((bid == BI_log))   {   /* natural log; log(x, base) for any base */
     if (n!=1 && n!=2) arity_error(call->line,"log","a number and an optional base: log(x) or log(x, base)",n);
     want_num(call->line,"log",1,a[0],"log(x)  or  log(x, base)");
     if (n==2) want_num(call->line,"log",2,a[1],"log(x, base)");
@@ -2632,17 +3028,17 @@ static Value call_builtin(Expr *call, Env *env) {
     if (n==2) { if (a[1].num<=0 || a[1].num==1) fail_kind(call->line,"math","a logarithm base must be positive and not 1."); return vnum(log(a[0].num)/log(a[1].num)); }
     return vnum(log(a[0].num));
   }
-  if (!strcmp(name, "pi"))    { if (n!=0) arity_error(call->line,"pi","no inputs, like pi()",n); return vnum(3.14159265358979323846); }
-  if (!strcmp(name, "args"))  { if (n!=0) arity_error(call->line,"args","no inputs, like args()",n); SList *l=list_new(); for (int i=0;i<g_prog_nargs;i++) list_push(l, vstr(g_prog_args[i])); return vlist(l); }
-  if (!strcmp(name, "exit"))  { if (n>1) arity_error(call->line,"exit","an optional exit code, like exit(0) or exit(1)",n); if (n==1) want_num(call->line,"exit",1,a[0],"exit(0)"); exit(n==1 ? (int)a[0].num : 0); }
-  if (!strcmp(name, "env"))   {   /* read an environment variable; off in --sandbox (may hold secrets) */
+  if ((bid == BI_pi))    { if (n!=0) arity_error(call->line,"pi","no inputs, like pi()",n); return vnum(3.14159265358979323846); }
+  if ((bid == BI_args))  { if (n!=0) arity_error(call->line,"args","no inputs, like args()",n); SList *l=list_new(); for (int i=0;i<g_prog_nargs;i++) list_push(l, vstr(g_prog_args[i])); return vlist(l); }
+  if ((bid == BI_exit))  { if (n>1) arity_error(call->line,"exit","an optional exit code, like exit(0) or exit(1)",n); if (n==1) want_num(call->line,"exit",1,a[0],"exit(0)"); exit(n==1 ? (int)a[0].num : 0); }
+  if ((bid == BI_env))   {   /* read an environment variable; off in --sandbox (may hold secrets) */
     if (n<1 || n>2) arity_error(call->line,"env","a name and an optional default: env(\"HOME\") or env(\"PORT\", \"8080\")",n);
     want_str(call->line,"env",1,a[0],"env(\"HOME\")");
     const char *v = getenv(a[0].str ? a[0].str : "");
     if (v) return vstr(v);
     return n==2 ? a[1] : vnone();
   }
-  if (!strcmp(name, "matches")) {   /* does the WHOLE text match the regex pattern? */
+  if ((bid == BI_matches)) {   /* does the WHOLE text match the regex pattern? */
     if (n!=2) arity_error(call->line,"matches","text and a pattern, like matches(name, \"[a-z]+\")",n);
     want_str(call->line,"matches",1,a[0],"matches(name, \"[a-z]+\")");
     want_str(call->line,"matches",2,a[1],"matches(name, \"[a-z]+\")");
@@ -2652,7 +3048,7 @@ static Value call_builtin(Expr *call, Env *env) {
     re_free(&prog);
     return vbool(ok);
   }
-  if (!strcmp(name, "find")) {      /* the first substring matching the pattern, or nothing */
+  if ((bid == BI_find)) {      /* the first substring matching the pattern, or nothing */
     if (n!=2) arity_error(call->line,"find","text and a pattern, like find(s, \"[0-9]+\")",n);
     want_str(call->line,"find",1,a[0],"find(s, \"[0-9]+\")");
     want_str(call->line,"find",2,a[1],"find(s, \"[0-9]+\")");
@@ -2667,7 +3063,7 @@ static Value call_builtin(Expr *call, Env *env) {
     re_free(&prog);
     return rv;
   }
-  if (!strcmp(name, "find_all")) {  /* every non-overlapping match, as a list of text */
+  if ((bid == BI_find_all)) {  /* every non-overlapping match, as a list of text */
     if (n!=2) arity_error(call->line,"find_all","text and a pattern, like find_all(s, \"[0-9]+\")",n);
     want_str(call->line,"find_all",1,a[0],"find_all(s, \"[0-9]+\")");
     want_str(call->line,"find_all",2,a[1],"find_all(s, \"[0-9]+\")");
@@ -2683,7 +3079,7 @@ static Value call_builtin(Expr *call, Env *env) {
     re_free(&prog);
     return vlist(l);
   }
-  if (!strcmp(name, "captures")) {  /* first match as [whole, group1, group2, ...]; a group that didn't match is nothing */
+  if ((bid == BI_captures)) {  /* first match as [whole, group1, group2, ...]; a group that didn't match is nothing */
     if (n!=2) arity_error(call->line,"captures","text and a pattern, like captures(s, \"([0-9]+)-([0-9]+)\")",n);
     want_str(call->line,"captures",1,a[0],"captures(s, \"(\\\\d+)\")");
     want_str(call->line,"captures",2,a[1],"captures(s, \"(\\\\d+)\")");
@@ -2701,19 +3097,19 @@ static Value call_builtin(Expr *call, Env *env) {
     re_free(&prog);
     return rv;
   }
-  if (!strcmp(name, "min") || !strcmp(name, "max")) {
+  if ((bid == BI_min) || (bid == BI_max)) {
     if (n<1) arity_error(call->line, name, "at least one number, like min(3, 7) or min([3, 7])", n);
     double best=0; int set=0; int wantMin = (name[1]=='i');
     for (int i=0;i<n;i++){ if(a[i].type!=V_NUM){ char m[160], d[96]; val_describe(a[i], d, sizeof d); snprintf(m, sizeof m, "%s works on numbers, but input %d is %s.", name, i+1, d); fail_kind(call->line,"type",m); } if(!set||(wantMin?a[i].num<best:a[i].num>best)){best=a[i].num;set=1;} }
     return vnum(best);
   }
-  if (!strcmp(name, "random")) {
+  if ((bid == BI_random)) {
     if (n==0) return vnum((double)rand()/((double)RAND_MAX+1.0));
     if (n==1 && a[0].type==V_NUM) { long long hi=(long long)a[0].num; if(hi<=0) return vnum(0); return vnum((double)(rand()%hi)); }
     if (n==2 && a[0].type==V_NUM && a[1].type==V_NUM) { long long lo=(long long)a[0].num,hi=(long long)a[1].num; if(hi<lo){long long t=lo;lo=hi;hi=t;} return vnum((double)(lo+rand()%(hi-lo+1))); }
     fail(call->line,"random() gives 0..1; random(n) or random(a,b) give whole numbers.");
   }
-  if (!strcmp(name, "number")) {
+  if ((bid == BI_number)) {
     if (n!=1) arity_error(call->line,"number","one input, like number(\"42\")",n);
     if (a[0].type==V_NUM) return a[0];
     if (a[0].type==V_STR) {
@@ -2727,7 +3123,7 @@ static Value call_builtin(Expr *call, Env *env) {
     }
     return vnone();
   }
-  if (!strcmp(name,"is_number")) {                  /* yes if number() would parse this as a number */
+  if ((bid == BI_is_number)) {                  /* yes if number() would parse this as a number */
     if (n!=1) arity_error(call->line,"is_number","one input, like is_number(\"42\")",n);
     if (a[0].type==V_NUM) return vbool(1);
     if (a[0].type!=V_STR) return vbool(0);
@@ -2739,77 +3135,77 @@ static Value call_builtin(Expr *call, Env *env) {
     while(*end==' '||*end=='\t'||*end=='\n'||*end=='\r')end++;
     return vbool(end!=p && *end==0 && isfinite(d));
   }
-  if (!strcmp(name,"code")) {                        /* code("A") -> 65 — the first character's byte value */
+  if ((bid == BI_code)) {                        /* code("A") -> 65 — the first character's byte value */
     want_one_str(call->line,"code",n,a,"code(\"A\")");
     const char*s=a[0].str?a[0].str:"";
     if(!s[0]) fail_kind(call->line,"value","code needs at least one character, but the text is empty.");
     return vnum((double)(unsigned char)s[0]);
   }
-  if (!strcmp(name,"char")) {                        /* char(65) -> "A" — a one-character string from a byte value */
+  if ((bid == BI_char)) {                        /* char(65) -> "A" — a one-character string from a byte value */
     want_one_num(call->line,"char",n,a,"char(65)");
     int code=(int)a[0].num;
     if(code<1||code>255) fail_kind(call->line,"value","char needs a number from 1 to 255 (Sprout text can't hold a zero byte).");
-    char buf[2]={(char)code,0}; return vstr_take(dup_str(buf));
+    char buf[2]={(char)code,0}; return vstr(buf);
   }
   /* ---- text ---- */
-  if (!strcmp(name,"upper")||!strcmp(name,"lower")) {
+  if ((bid == BI_upper)||(bid == BI_lower)) {
     want_one_str(call->line, name, n, a, "upper(text)");
     char *s=dup_str(a[0].str?a[0].str:""); int up=(name[0]=='u');
     for (char*p=s;*p;p++) *p = up ? (char)toupper((unsigned char)*p) : (char)tolower((unsigned char)*p);
     return vstr_take(s);
   }
-  if (!strcmp(name,"trim")) {
+  if ((bid == BI_trim)) {
     want_one_str(call->line,"trim",n,a,"trim(text)");
     const char*p=a[0].str?a[0].str:""; while(*p==' '||*p=='\t'||*p=='\n'||*p=='\r')p++;
     int e=(int)strlen(p); while(e>0&&(p[e-1]==' '||p[e-1]=='\t'||p[e-1]=='\n'||p[e-1]=='\r'))e--;
     char*s=(char*)malloc(e+1); memcpy(s,p,e); s[e]=0; return vstr_take(s);
   }
-  if (!strcmp(name,"replace")) {
+  if ((bid == BI_replace)) {
     if (n!=3) arity_error(call->line,"replace","three pieces of text: replace(text, find, with)",n);
     want_str(call->line,"replace",1,a[0],"replace(text, \"a\", \"b\")");
     want_str(call->line,"replace",2,a[1],"replace(text, \"a\", \"b\")");
     want_str(call->line,"replace",3,a[2],"replace(text, \"a\", \"b\")");
     return vstr_take(str_replace_all(a[0].str?a[0].str:"", a[1].str?a[1].str:"", a[2].str?a[2].str:""));
   }
-  if (!strcmp(name,"split")) {
+  if ((bid == BI_split)) {
     if (n!=2) arity_error(call->line,"split","text and a separator, like split(csv, \",\")",n);
     want_str(call->line,"split",1,a[0],"split(csv, \",\")");
     want_str(call->line,"split",2,a[1],"split(csv, \",\")");
     const char*s=a[0].str?a[0].str:""; const char*sep=a[1].str?a[1].str:""; SList*l=list_new();
-    if (!*sep) { for(int i=0;s[i];){int cl=utf8_clen((unsigned char)s[i]);char ch[5];int k=0;for(;k<cl&&s[i+k];k++)ch[k]=s[i+k];ch[k]=0;list_push(l,vstr_take(dup_str(ch)));i+=k?k:1;} return vlist(l); }
+    if (!*sep) { for(int i=0;s[i];){int cl=utf8_clen((unsigned char)s[i]);char ch[5];int k=0;for(;k<cl&&s[i+k];k++)ch[k]=s[i+k];ch[k]=0;list_push(l,vchar(ch));i+=k?k:1;} return vlist(l); }
     size_t sl=strlen(sep); const char*start=s;
-    for(;;){ const char*hit=strstr(start,sep); if(!hit){ list_push(l,vstr_take(dup_str(start))); break; } int ln=(int)(hit-start); char*part=(char*)malloc(ln+1); memcpy(part,start,ln); part[ln]=0; list_push(l,vstr_take(part)); start=hit+sl; }
+    for(;;){ const char*hit=strstr(start,sep); if(!hit){ list_push(l,vstr(start)); break; } int ln=(int)(hit-start); list_push(l,vstr_n(start,(size_t)ln)); start=hit+sl; }
     return vlist(l);
   }
-  if (!strcmp(name,"join")) {
+  if ((bid == BI_join)) {
     if (n!=2) arity_error(call->line,"join","a list and a separator, like join(items, \", \")",n);
     want_list(call->line,"join",1,a[0],"join(items, \", \")");
     const char*sep=(a[1].type==V_STR&&a[1].str)?a[1].str:""; size_t cap=0,len=0; char*out=NULL;
-    for(int i=0;a[0].list&&i<a[0].list->n;i++){ if(i) sb_add(&out,&cap,&len,sep); char*t=stringify(a[0].list->items[i]); sb_add(&out,&cap,&len,t); }
+    for(int i=0;a[0].list&&i<a[0].list->n;i++){ if(i) sb_add(&out,&cap,&len,sep); Value it=a[0].list->items[i]; if(it.type==V_STR) sb_add(&out,&cap,&len,it.str?it.str:""); else { char*t=stringify(it); sb_add(&out,&cap,&len,t); free(t); } }   /* text is appended as it is; anything else is converted, appended, and the conversion freed */
     if(!out) out=dup_str("");
     return vstr_take(out);
   }
   /* ---- input ---- */
-  if (!strcmp(name,"ask")) {
+  if ((bid == BI_ask)) {
     if (n>=1 && a[0].type==V_STR) { fputs(a[0].str?a[0].str:"", stdout); fflush(stdout); }
     char line[4096]; if (!fgets(line,sizeof line,stdin)) return vnone();
     size_t L=strlen(line); while(L&&(line[L-1]=='\n'||line[L-1]=='\r')) line[--L]=0;
-    return vstr_take(dup_str(line));
+    return vstr(line);
   }
   /* ---- time ---- */
-  if (!strcmp(name,"now")||!strcmp(name,"today")) {
+  if ((bid == BI_now)||(bid == BI_today)) {
     time_t tt=time(NULL); struct tm*lt=localtime(&tt); char buf[64];
     if (name[0]=='n') strftime(buf,sizeof buf,"%Y-%m-%d %H:%M:%S",lt); else strftime(buf,sizeof buf,"%Y-%m-%d",lt);
-    return vstr_take(dup_str(buf));
+    return vstr(buf);
   }
-  if (!strcmp(name,"time")) {   /* the current moment as a number: seconds since 1970 (the Unix epoch) */
+  if ((bid == BI_time)) {   /* the current moment as a number: seconds since 1970 (the Unix epoch) */
     if (n!=0) arity_error(call->line,"time","no inputs, like time()",n);
     return vnum((double)time(NULL));
   }
-  if (!strcmp(name,"days"))    { want_one_num(call->line,"days",n,a,"days(7)");    return vnum(a[0].num*86400.0); }
-  if (!strcmp(name,"hours"))   { want_one_num(call->line,"hours",n,a,"hours(3)");  return vnum(a[0].num*3600.0); }
-  if (!strcmp(name,"minutes")) { want_one_num(call->line,"minutes",n,a,"minutes(30)"); return vnum(a[0].num*60.0); }
-  if (!strcmp(name,"time_parts")) {   /* break a timestamp into a map of named parts */
+  if ((bid == BI_days))    { want_one_num(call->line,"days",n,a,"days(7)");    return vnum(a[0].num*86400.0); }
+  if ((bid == BI_hours))   { want_one_num(call->line,"hours",n,a,"hours(3)");  return vnum(a[0].num*3600.0); }
+  if ((bid == BI_minutes)) { want_one_num(call->line,"minutes",n,a,"minutes(30)"); return vnum(a[0].num*60.0); }
+  if ((bid == BI_time_parts)) {   /* break a timestamp into a map of named parts */
     want_one_num(call->line,"time_parts",n,a,"time_parts(time())");
     time_t tt=(time_t)a[0].num; struct tm*lt=localtime(&tt);
     if (!lt) fail_kind(call->line,"math","that timestamp is out of range.");
@@ -2820,7 +3216,7 @@ static Value call_builtin(Expr *call, Env *env) {
     map_set(m,"weekday",vstr(wd[lt->tm_wday%7]));
     return vmap(m);
   }
-  if (!strcmp(name,"time_make")) {   /* build a timestamp from year, month, day [, hour, minute, second] */
+  if ((bid == BI_time_make)) {   /* build a timestamp from year, month, day [, hour, minute, second] */
     if (n<3||n>6) arity_error(call->line,"time_make","year, month, day (and optionally hour, minute, second)",n);
     for (int i=0;i<n;i++) if (a[i].type!=V_NUM) arg_error(call->line,"time_make",i+1,"a number",a[i],"time_make(2026, 12, 25)");
     struct tm t; memset(&t,0,sizeof t);
@@ -2830,14 +3226,14 @@ static Value call_builtin(Expr *call, Env *env) {
     if (tt==(time_t)-1) fail_kind(call->line,"math","that date can't be made (check the numbers).");
     return vnum((double)tt);
   }
-  if (!strcmp(name,"time_format")) {   /* a timestamp as readable text: YYYY-MM-DD HH:MM:SS */
+  if ((bid == BI_time_format)) {   /* a timestamp as readable text: YYYY-MM-DD HH:MM:SS */
     want_one_num(call->line,"time_format",n,a,"time_format(time())");
     time_t tt=(time_t)a[0].num; struct tm*lt=localtime(&tt);
     if (!lt) fail_kind(call->line,"math","that timestamp is out of range.");
     char buf[64]; strftime(buf,sizeof buf,"%Y-%m-%d %H:%M:%S",lt);
-    return vstr_take(dup_str(buf));
+    return vstr(buf);
   }
-  if (!strcmp(name,"wait")) {
+  if ((bid == BI_wait)) {
     want_one_num(call->line,"wait",n,a,"wait(2)");
     if (a[0].num>0) {
 #ifdef _WIN32
@@ -2849,22 +3245,22 @@ static Value call_builtin(Expr *call, Env *env) {
     return vnone();
   }
   /* ---- files ---- */
-  if (!strcmp(name,"read")) {
+  if ((bid == BI_read)) {
     want_one_str(call->line,"read",n,a,"read(\"notes.txt\")");
     char*c=read_whole_file(a[0].str?a[0].str:""); return c ? vstr_take(c) : vnone();
   }
-  if (!strcmp(name,"write")||!strcmp(name,"append")) {
+  if ((bid == BI_write)||(bid == BI_append)) {
     if (n!=2) arity_error(call->line, name, "a file name and some text, like write(\"f.txt\", \"hi\")", n);
     want_str(call->line, name, 1, a[0], "write(\"f.txt\", \"hi\")");
     FILE*f=fopen(a[0].str?a[0].str:"", name[0]=='a'?"ab":"wb"); if(!f) fail_kind(call->line,"io","I couldn't open that file to write.");
     char*t=stringify(a[1]); fwrite(t,1,strlen(t),f); fclose(f); return vnone();
   }
-  if (!strcmp(name,"exists")) {
+  if ((bid == BI_exists)) {
     want_one_str(call->line,"exists",n,a,"exists(\"notes.txt\")");
     FILE*f=fopen(a[0].str?a[0].str:"","rb"); if(f){fclose(f);return vbool(1);} return vbool(0);
   }
   /* ---- persistence: remember/recall/forget across runs (a key/value store in sprout.data.json) ---- */
-  if (!strcmp(name,"remember")) {
+  if ((bid == BI_remember)) {
     if (n != 2) arity_error(call->line, "remember", "a name (text) and a value, like remember(\"score\", 10)", n);
     want_str(call->line, "remember", 1, a[0], "remember(\"score\", 10)");
     SMap *m = store_load();
@@ -2872,17 +3268,18 @@ static Value call_builtin(Expr *call, Env *env) {
     if (!store_save(m)) fail_kind(call->line, "io", "I couldn't save to the data file (sprout.data.json).");
     return vnone();
   }
-  if (!strcmp(name,"recall")) {
+  if ((bid == BI_recall)) {
     want_one_str(call->line,"recall",n,a,"recall(\"score\")");
     SMap *m = store_load();
     int i = map_index(m, a[0].str ? a[0].str : "");
     return i >= 0 ? deep_copy(m->vals[i]) : vnone();   /* missing -> nothing; deep_copy so the result is independent of the store */
   }
-  if (!strcmp(name,"forget")) {
+  if ((bid == BI_forget)) {
     want_one_str(call->line, "forget", n, a, "forget(\"score\")");
     SMap *m = store_load();
     int i = map_index(m, a[0].str ? a[0].str : "");
     if (i < 0) return vbool(0);                   /* nothing to forget */
+    map_own(m);
     free(m->keys[i]);
     for (int k = i; k < m->n - 1; k++) { m->keys[k] = m->keys[k + 1]; m->vals[k] = m->vals[k + 1]; }
     m->n--;
@@ -2891,18 +3288,18 @@ static Value call_builtin(Expr *call, Env *env) {
     return vbool(1);
   }
   /* ---- the superpowers: web, json, shell ---- */
-  if (!strcmp(name,"get")) {
+  if ((bid == BI_get)) {
     want_one_str(call->line, "get", n, a, "get(\"https://...\")");
     char*body=http_get(a[0].str?a[0].str:""); return body ? vstr_take(body) : vnone();
   }
-  if (!strcmp(name,"json")) {
+  if ((bid == BI_json)) {
     want_one_str(call->line, "json", n, a, "json(text)");
     return parse_json(a[0].str?a[0].str:"");
   }
   /* `run` moved into the system module: use system  ->  system.run("...") */
-  if (!strcmp(name,"run")) fail(call->line, "run now lives in the system module.\n\n  Put 'use system' at the top, then call:  system.run(\"echo hi\")");
+  if ((bid == BI_run)) fail(call->line, "run now lives in the system module.\n\n  Put 'use system' at the top, then call:  system.run(\"echo hi\")");
   /* ---- discovery + color ---- */
-  if (!strcmp(name,"explore")) {
+  if ((bid == BI_explore)) {
     if (n!=1) arity_error(call->line, "explore", "one thing, like explore(json(get(url)))", n);
     Value v = a[0];
     if (v.type == V_STR) { Value parsed = parse_json(v.str?v.str:""); if (parsed.type==V_MAP || parsed.type==V_LIST) v = parsed; }
@@ -2910,7 +3307,7 @@ static Value call_builtin(Expr *call, Env *env) {
     explore_flatten(v, "", out, 0);
     return vlist(out);
   }
-  if (!strcmp(name,"color")) {
+  if ((bid == BI_color)) {
     if (n!=2) arity_error(call->line, "color", "a color name and text, like color(\"red\", \"hi\")", n);
     want_str(call->line, "color", 1, a[0], "color(\"red\", \"hi\")");
     want_str(call->line, "color", 2, a[1], "color(\"red\", \"hi\")");
@@ -2930,6 +3327,7 @@ static Value call_builtin(Expr *call, Env *env) {
     snprintf(out,need,"\x1b[%sm%s\x1b[0m",code,t); return vstr_take(out);
   }
 
+  if (bid >= BI_clock) return win_builtin(bid, call, n, a);   /* clock and the window builtins */
   {
     char msg[400]; const char *sug = suggest_name(name, NULL, 0);
     if (sug) snprintf(msg, sizeof msg, "I don't know a task or function called '%s'.\n\n  Did you mean '%s'?", name, sug);
@@ -2960,6 +3358,11 @@ static Value apply_arith(TokType op, Value l, Value r, int line) {
       for (int i = 0; r.map && i < r.map->n; i++) map_set(out, r.map->keys[i], r.map->vals[i]);
       return vmap(out);
     }
+    if (l.type == V_STR && r.type == V_STR) {            /* text + text: the result is made once, in place (it used to copy each side, join the copies, copy the result, then free three buffers) */
+      const char *a = l.str ? l.str : "", *b = r.str ? r.str : ""; size_t la = strlen(a), lb = strlen(b);
+      char *out = (char *)gc_alloc(GC_STR, la + lb + 1); memcpy(out, a, la); memcpy(out + la, b, lb + 1);
+      Value rv = {0}; rv.type = V_STR; rv.str = out; return rv;
+    }
     if (l.type == V_STR || r.type == V_STR) { char *a = stringify(l), *b = stringify(r); char *out = (char *)malloc(strlen(a) + strlen(b) + 1); strcpy(out, a); strcat(out, b); Value rv = vstr_take(out); free(a); free(b); return rv; }
     if (l.type == V_NUM && r.type == V_NUM) return vnum(check_finite(l.num + r.num, line));
     { char buf[320]; const char *nn = (l.type==V_NONE||r.type==V_NONE) ? "\n\n  A 'nothing' here usually means a map key that doesn't exist (a typo?) or a value that was never set." : "\n\n  '+' adds two numbers or joins text \xE2\x80\x94 convert one first, e.g.  number(x)  or  \"\" + x."; snprintf(buf, sizeof buf, "I can't add %s and %s.%s", type_name(l), type_name(r), nn); fail_kind(line, "type", buf); }
@@ -2987,45 +3390,49 @@ static Value apply_arith(TokType op, Value l, Value r, int line) {
   return vnum(check_finite(op == T_SLASH ? l.num / r.num : fmod(l.num, r.num), line));
 }
 
-static Value eval_binary(Expr *e, Env *env) {
-  Value l = eval(e->left, env), r = eval(e->right, env);
-  switch (e->op) {
+/* a binary operator on two values: the one rule, used by the interpreter and by compiled tasks */
+static Value binary_vals(TokType op, Value l, Value r, int line) {
+  switch (op) {
     case T_PLUS: case T_MINUS: case T_STAR: case T_SLASH: case T_PERCENT: {
-      const char *opm = (e->op==T_PLUS)?"plus":(e->op==T_MINUS)?"minus":(e->op==T_STAR)?"multiply":(e->op==T_SLASH)?"divide":"modulo";
+      const char *opm = (op==T_PLUS)?"plus":(op==T_MINUS)?"minus":(op==T_STAR)?"multiply":(op==T_SLASH)?"divide":"modulo";
       TaskDef *om = type_op_method(l, opm);            /* a type overloads + - * / % via plus/minus/multiply/divide/modulo */
-      if (om) { Value argv[2] = { l, r }; return call_task_v(om, argv, 2, e->line); }
-      return apply_arith(e->op, l, r, e->line);
+      if (om) { Value argv[2] = { l, r }; return call_task_v(om, argv, 2, line); }
+      return apply_arith(op, l, r, line);
     }
     case T_LT: case T_LE: case T_GT: case T_GE: {
       int cmp;
       TaskDef *cm = type_op_method(l, "compare");      /* a type orders itself via compare(self, other) -> number */
       if (cm) {
         Value argv[2] = { l, r };
-        Value cv = call_task_v(cm, argv, 2, e->line);
-        if (cv.type != V_NUM) fail_kind(e->line, "type", "compare(self, other) must give a number (< 0, 0, or > 0).");
+        Value cv = call_task_v(cm, argv, 2, line);
+        if (cv.type != V_NUM) fail_kind(line, "type", "compare(self, other) must give a number (< 0, 0, or > 0).");
         cmp = (cv.num < 0) ? -1 : (cv.num > 0) ? 1 : 0;
       }
       else if (l.type == V_NUM && r.type == V_NUM) cmp = (l.num < r.num) ? -1 : (l.num > r.num) ? 1 : 0;
       else if (l.type == V_STR && r.type == V_STR) cmp = strcmp(l.str, r.str);
-      else { char buf[256]; snprintf(buf, sizeof buf, "I can't compare %s with %s \xE2\x80\x94 I compare two numbers or two pieces of text (or a type with a compare method).", type_name(l), type_name(r)); fail_kind(e->line, "type", buf); return vnone(); }
-      if (e->op == T_LT) return vbool(cmp < 0);
-      if (e->op == T_LE) return vbool(cmp <= 0);
-      if (e->op == T_GT) return vbool(cmp > 0);
+      else { char buf[256]; snprintf(buf, sizeof buf, "I can't compare %s with %s \xE2\x80\x94 I compare two numbers or two pieces of text (or a type with a compare method).", type_name(l), type_name(r)); fail_kind(line, "type", buf); return vnone(); }
+      if (op == T_LT) return vbool(cmp < 0);
+      if (op == T_LE) return vbool(cmp <= 0);
+      if (op == T_GT) return vbool(cmp > 0);
       return vbool(cmp >= 0);
     }
     case T_EQEQ: case T_BANGEQ: {
       TaskDef *em = type_op_method(l, "equals");       /* a type defines equals(self, other) -> yes/no */
-      int eq = em ? is_truthy(call_task_v(em, (Value[]){ l, r }, 2, e->line)) : values_equal(l, r);
-      return vbool(e->op == T_EQEQ ? eq : !eq);
+      int eq = em ? is_truthy(call_task_v(em, (Value[]){ l, r }, 2, line)) : values_equal(l, r);
+      return vbool(op == T_EQEQ ? eq : !eq);
     }
     case T_IN:    /* `x in xs` — membership: list item, map key, or substring of text */
       if (r.type == V_LIST) { for (int i = 0; r.list && i < r.list->n; i++) if (values_equal(l, r.list->items[i])) return vbool(1); return vbool(0); }
       if (r.type == V_MAP)  return vbool(l.type == V_STR && r.map && map_index(r.map, l.str ? l.str : "") >= 0);
-      if (r.type == V_STR)  { if (l.type != V_STR) fail_kind(e->line, "type", "to test text membership, the left side of 'in' must be text too."); return vbool(strstr(r.str ? r.str : "", l.str ? l.str : "") != NULL); }
-      fail_kind(e->line, "type", "'in' needs a list, a map, or text on the right (like:  x in things)."); return vnone();
-    default: fail(e->line, "unknown operator."); return vnone();
+      if (r.type == V_STR)  { if (l.type != V_STR) fail_kind(line, "type", "to test text membership, the left side of 'in' must be text too."); return vbool(strstr(r.str ? r.str : "", l.str ? l.str : "") != NULL); }
+      fail_kind(line, "type", "'in' needs a list, a map, or text on the right (like:  x in things)."); return vnone();
+    default: fail(line, "unknown operator."); return vnone();
   }
   return vnone();
+}
+static Value eval_binary(Expr *e, Env *env) {
+  Value l = eval(e->left, env), r = eval(e->right, env);
+  return binary_vals(e->op, l, r, e->line);
 }
 
 /* the built-in `system` module: OS-level, explicit (use system) actions like system.run(...) */
@@ -3051,7 +3458,7 @@ struct TypeReg { char *name; char *parent; int fileid; char **fields; Expr **def
 static TypeReg *g_types = NULL; static int g_ntypes = 0, g_captypes = 0;
 
 static TypeReg *type_find(const char *name) {
-  for (int i = 0; i < g_ntypes; i++) if (!strcmp(g_types[i].name, name)) return &g_types[i];
+  for (int i = 0; i < g_ntypes; i++) if (STREQ(g_types[i].name, name)) return &g_types[i];
   return NULL;
 }
 /* find a method by name, looking up the inheritance chain (child overrides parent). */
@@ -3220,11 +3627,104 @@ static Value call_module(Expr *e, Env *env) {
   return call_task_def(t, e, env);
 }
 
+/* The shape of a map literal: its distinct keys in the order they first appear. A key written
+   twice keeps its first place and gets the last value, as map_set would have done. */
+static void expr_map_shape(Expr *e) {
+  char *names[MAP_RECORD_MAX]; int n = 0;
+  int *at = (int *)malloc((size_t)e->nargs * sizeof(int));
+  if (!at) fail(0, "ran out of memory.");
+  for (int i = 0; i < e->nargs; i++) {
+    int j = 0;
+    while (j < n && strcmp(names[j], e->keys[i]) != 0) j++;
+    if (j == n) names[n++] = e->keys[i];
+    at[i] = j;
+  }
+  e->shape_at = at; e->shape = shape_get(names, n);
+}
+/* [expr for each x in xs (when cond)]. Out of eval() for the same reason as eval_map below. */
+GC_NOINLINE static Value eval_comprehension(Expr *e, Env *env) {
+  Value it = eval(e->right, env);
+  SList *out = list_new();
+  if (it.type == V_LIST) {
+    int len = it.list ? it.list->n : 0;
+    for (int i = 0; i < len; i++) {
+      Env *be = env_new(env); env_define(be, e->name, it.list->items[i]);
+      if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
+    }
+  } else if (it.type == V_MAP) {                   /* loops over the keys (like `for each k in map`) */
+    int len = it.map ? it.map->n : 0;
+    for (int i = 0; i < len && i < it.map->n; i++) {   /* stop where the map now ends: the body may have removed keys */
+      Env *be = env_new(env); env_define(be, e->name, vstr(it.map->keys[i]));
+      if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
+    }
+  } else if (it.type == V_STR) {                   /* one whole UTF-8 character per step */
+    const char *p = it.str ? it.str : "";
+    for (int i = 0; p[i]; ) {
+      int cl = utf8_clen((unsigned char)p[i]); char ch[5]; int k = 0;
+      for (; k < cl && p[i + k]; k++) { ch[k] = p[i + k]; }
+      ch[k] = 0;
+      Env *be = env_new(env); env_define(be, e->name, vchar(ch));
+      if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
+      i += k ? k : 1;
+    }
+  } else fail_kind(e->line, "type", "a comprehension can only loop over a list, a map, or text.");
+  return vlist(out);
+}
+/* A map literal. Kept out of eval() on purpose: eval calls itself for every nested expression,
+   and each local added to it makes every one of those calls heavier (measured: with this code
+   inside eval the interpreted browser was 6 % slower). */
+GC_NOINLINE static Value eval_map(Expr *e, Env *env) {
+  if (e->nargs > 0 && e->nargs <= MAP_RECORD_MAX) {           /* a small literal: a record (see "records") */
+    if (!e->shape) expr_map_shape(e);
+    SMap *m = map_new_shaped(e->shape);
+    for (int i = 0; i < e->nargs; i++) { Value v = eval(e->args[i], env); m->vals[e->shape_at[i]] = v; }
+    return vmap(m);
+  }
+  SMap *m = map_new();
+  for (int i = 0; i < e->nargs; i++) map_set(m, e->keys[i], eval(e->args[i], env));
+  return vmap(m);
+}
+/* target[index] on two values: the one rule, used by the interpreter and by compiled tasks */
+static Value index_vals(Value c, Value ix, int line) {
+  if (c.type == V_LIST) {
+    if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a list position must be a number, but you used %s.", d); fail_kind(line, "type", m); }
+    if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a list position must be a whole number, but you used %g.", ix.num); fail_kind(line, "type", m); }
+    int len = c.list ? c.list->n : 0; long long i = (long long)ix.num, at = i < 0 ? i + len : i;   /* xs[-1] is the last item */
+    if (!c.list || at < 0 || at >= len) { char m[220]; if (len == 0) snprintf(m, sizeof m, "you asked for position %lld, but this list is empty.", i); else snprintf(m, sizeof m, "position %lld doesn't exist \xE2\x80\x94 this list has %d item%s (use 0 to %d, or -1 to -%d from the end).", i, len, len == 1 ? "" : "s", len - 1, len); fail_kind(line, "index", m); }
+    return c.list->items[at];
+  }
+  if (c.type == V_MAP) {
+    if (ix.type != V_STR) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a map key must be text, but you used %s.", d); fail_kind(line, "type", m); }
+    int i = c.map ? map_index(c.map, ix.str) : -1;
+    if (i >= 0) return c.map->vals[i];
+    { const char *sug = nearest_map_key(c.map, ix.str); if (sug) fail_map_key(line, c, ix.str ? ix.str : "", sug); }
+    return vnone();   /* a genuinely-absent key reads as nothing (optional lookups) */
+  }
+  if (c.type == V_STR) {                              /* text[i] -> the i-th character (UTF-8 aware) */
+    if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a text position must be a number, but you used %s.", d); fail_kind(line, "type", m); }
+    if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a text position must be a whole number, but you used %g.", ix.num); fail_kind(line, "type", m); }
+    long long want = (long long)ix.num, seek = want;   /* keep `want` as the ORIGINAL index for error messages */
+    const char *p = c.str ? c.str : "";
+    if (want < 0) { long long n = 0; for (int j = 0; p[j]; j += utf8_step(p + j)) n++; seek = want + n; }   /* "hi"[-1] is the last char */
+    long long idx = 0;
+    for (int i = 0; p[i]; ) {
+      int cl = utf8_clen((unsigned char)p[i]); int k = 0; char ch[5];
+      for (; k < cl && p[i + k]; k++) ch[k] = p[i + k];
+      ch[k] = 0;
+      if (idx == seek) return vchar(ch);
+      idx++; i += k ? k : 1;
+    }
+    { char m[200]; if (idx == 0) snprintf(m, sizeof m, "you asked for position %lld, but this text is empty.", want); else snprintf(m, sizeof m, "position %lld doesn't exist in this text \xE2\x80\x94 it has %lld character%s (valid positions are 0 to %lld).", want, idx, idx == 1 ? "" : "s", idx - 1); fail_kind(line, "index", m); }
+  }
+  if (c.type == V_NONE) fail_kind(line, "type", "you tried to look inside 'nothing' with [ ] - there's nothing there to index.");
+  fail_kind(line, "type", "I can only look inside a list, a map, or text with [ ].");
+  return vnone();
+}
 static Value eval(Expr *e, Env *env) {
   if (stack_too_deep()) fail(e->line, "this is nested too deeply.");
   switch (e->kind) {
     case E_NUM:  return vnum(e->num);
-    case E_STR:  return vstr(e->str);
+    case E_STR:  return vstr_shared(e->str);            /* a literal's text lives as long as the program: share it, don't copy it */
     case E_BOOL: return vbool(e->boolean);
     case E_NONE: return vnone();
     case E_LAMBDA: {                                  /* a lambda value: copy the static template, capture THIS env */
@@ -3245,34 +3745,7 @@ static Value eval(Expr *e, Env *env) {
       for (long long i = lo; i <= hi; i++) list_push(out, vnum((double)i));  /* inclusive; EMPTY if a > b (use reverse(a to b) to count down) */
       return vlist(out);
     }
-    case E_COMPREHENSION: {                            /* [expr for each x in xs (when cond)] */
-      Value it = eval(e->right, env);
-      SList *out = list_new();
-      if (it.type == V_LIST) {
-        int len = it.list ? it.list->n : 0;
-        for (int i = 0; i < len; i++) {
-          Env *be = env_new(env); env_define(be, e->name, it.list->items[i]);
-          if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
-        }
-      } else if (it.type == V_MAP) {                   /* loops over the keys (like `for each k in map`) */
-        int len = it.map ? it.map->n : 0;
-        for (int i = 0; i < len; i++) {
-          Env *be = env_new(env); env_define(be, e->name, vstr_take(dup_str(it.map->keys[i])));
-          if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
-        }
-      } else if (it.type == V_STR) {                   /* one whole UTF-8 character per step */
-        const char *p = it.str ? it.str : "";
-        for (int i = 0; p[i]; ) {
-          int cl = utf8_clen((unsigned char)p[i]); char ch[5]; int k = 0;
-          for (; k < cl && p[i + k]; k++) { ch[k] = p[i + k]; }
-          ch[k] = 0;
-          Env *be = env_new(env); env_define(be, e->name, vstr_take(dup_str(ch)));
-          if (!e->operand || is_truthy(eval(e->operand, be))) list_push(out, eval(e->left, be));
-          i += k ? k : 1;
-        }
-      } else fail_kind(e->line, "type", "a comprehension can only loop over a list, a map, or text.");
-      return vlist(out);
-    }
+    case E_COMPREHENSION: return eval_comprehension(e, env);
     case E_VAR: {
       Value *v = env_find(env, e->name);
       if (!v) {
@@ -3302,8 +3775,8 @@ static Value eval(Expr *e, Env *env) {
     case E_CALL:   if (e->module) return call_module(e, env);
                    { Value *fv = env_find(env, e->name); if (fv && fv->type == V_TASK) return call_task_def(fv->task, e, env); }  /* call a task held in a variable */
                    { TypeReg *ty = type_find(e->name); if (ty) return type_instantiate(ty, e, env); }  /* TypeName(args) -> a new object */
-                   if (task_find(e->name)) return call_task(e, env);
-                   if (is_builtin_name(e->name)) return call_builtin(e, env);   /* a builtin (even if a variable shadows the name) */
+                   { TaskDef *td = task_find(e->name); if (td) return call_task_def(td, e, env); }
+                   if (expr_is_builtin(e)) return call_builtin(e, env);   /* a builtin (even if a variable shadows the name) */
                    { Value *fv = env_find(env, e->name); if (fv) { char m[200]; snprintf(m, sizeof m, "'%s' is %s, not a task, so it can't be called with ( ).", e->name, type_name(*fv)); fail_hard(e->line, "type", m); } }
                    return call_builtin(e, env);   /* unknown name -> the friendly "did you mean" error */
     case E_METHODCALL: { Value recv = eval(e->target, env); return type_method_call(recv, e->name, e->args, e->nargs, env, e->line); }
@@ -3319,43 +3792,8 @@ static Value eval(Expr *e, Env *env) {
       return v ? *v : vnone();
     }
     case E_LIST: { SList *l = list_new(); for (int i = 0; i < e->nargs; i++) list_push(l, eval(e->args[i], env)); return vlist(l); }
-    case E_MAP:  { SMap *m = map_new(); for (int i = 0; i < e->nargs; i++) map_set(m, e->keys[i], eval(e->args[i], env)); return vmap(m); }
-    case E_INDEX: {
-      Value c = eval(e->target, env), ix = eval(e->index, env);
-      if (c.type == V_LIST) {
-        if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a list position must be a number, but you used %s.", d); fail_kind(e->line, "type", m); }
-        if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a list position must be a whole number, but you used %g.", ix.num); fail_kind(e->line, "type", m); }
-        int len = c.list ? c.list->n : 0; long long i = (long long)ix.num, at = i < 0 ? i + len : i;   /* xs[-1] is the last item */
-        if (!c.list || at < 0 || at >= len) { char m[220]; if (len == 0) snprintf(m, sizeof m, "you asked for position %lld, but this list is empty.", i); else snprintf(m, sizeof m, "position %lld doesn't exist \xE2\x80\x94 this list has %d item%s (use 0 to %d, or -1 to -%d from the end).", i, len, len == 1 ? "" : "s", len - 1, len); fail_kind(e->line, "index", m); }
-        return c.list->items[at];
-      }
-      if (c.type == V_MAP) {
-        if (ix.type != V_STR) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a map key must be text, but you used %s.", d); fail_kind(e->line, "type", m); }
-        int i = c.map ? map_index(c.map, ix.str) : -1;
-        if (i >= 0) return c.map->vals[i];
-        { const char *sug = nearest_map_key(c.map, ix.str); if (sug) fail_map_key(e->line, c, ix.str ? ix.str : "", sug); }
-        return vnone();   /* a genuinely-absent key reads as nothing (optional lookups) */
-      }
-      if (c.type == V_STR) {                              /* text[i] -> the i-th character (UTF-8 aware) */
-        if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a text position must be a number, but you used %s.", d); fail_kind(e->line, "type", m); }
-        if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a text position must be a whole number, but you used %g.", ix.num); fail_kind(e->line, "type", m); }
-        long long want = (long long)ix.num, seek = want;   /* keep `want` as the ORIGINAL index for error messages */
-        const char *p = c.str ? c.str : "";
-        if (want < 0) { long long n = 0; for (int j = 0; p[j]; j += utf8_clen((unsigned char)p[j])) n++; seek = want + n; }   /* "hi"[-1] is the last char */
-        long long idx = 0;
-        for (int i = 0; p[i]; ) {
-          int cl = utf8_clen((unsigned char)p[i]); int k = 0; char ch[5];
-          for (; k < cl && p[i + k]; k++) ch[k] = p[i + k];
-          ch[k] = 0;
-          if (idx == seek) return vstr_take(dup_str(ch));
-          idx++; i += k ? k : 1;
-        }
-        { char m[200]; if (idx == 0) snprintf(m, sizeof m, "you asked for position %lld, but this text is empty.", want); else snprintf(m, sizeof m, "position %lld doesn't exist in this text \xE2\x80\x94 it has %lld character%s (valid positions are 0 to %lld).", want, idx, idx == 1 ? "" : "s", idx - 1); fail_kind(e->line, "index", m); }
-      }
-      if (c.type == V_NONE) fail_kind(e->line, "type", "you tried to look inside 'nothing' with [ ] - there's nothing there to index.");
-      fail_kind(e->line, "type", "I can only look inside a list, a map, or text with [ ].");
-      return vnone();
-    }
+    case E_MAP: return eval_map(e, env);
+    case E_INDEX: { Value c = eval(e->target, env), ix = eval(e->index, env); return index_vals(c, ix, e->line); }
     case E_SLICE: {                                     /* xs[a:b] / xs[a:] / xs[:b] / xs[:] — a sub-range (end exclusive) */
       Value c = eval(e->target, env);
       int have_s = e->index != NULL, have_e = e->operand != NULL;
@@ -3370,11 +3808,11 @@ static Value eval(Expr *e, Env *env) {
       }
       if (c.type == V_STR) {                            /* char-aware (UTF-8), like text[i] */
         const char *p = c.str ? c.str : ""; long long n = 0;
-        for (int j = 0; p[j]; j += utf8_clen((unsigned char)p[j])) n++;
+        for (int j = 0; p[j]; j += utf8_step(p + j)) n++;
         long long a = have_s ? (s < 0 ? s + n : s) : 0, b = have_e ? (en < 0 ? en + n : en) : n;
         if (a < 0) { a = 0; } if (b > n) { b = n; } if (b < a) { b = a; }
         size_t cap = 0, len = 0; char *out = NULL; long long idx = 0;
-        for (int j = 0; p[j]; ) { int cl = utf8_clen((unsigned char)p[j]); if (idx >= a && idx < b) { char ch[5]; int k = 0; for (; k < cl && p[j + k]; k++) ch[k] = p[j + k]; ch[k] = 0; sb_add(&out, &cap, &len, ch); } idx++; j += cl ? cl : 1; }
+        for (int j = 0; p[j]; ) { int cl = utf8_clen((unsigned char)p[j]); if (idx >= a && idx < b) { char ch[5]; int k = 0; for (; k < cl && p[j + k]; k++) ch[k] = p[j + k]; ch[k] = 0; sb_add(&out, &cap, &len, ch); } idx++; j += utf8_step(p + j); }
         Value rv = vstr(out ? out : ""); free(out); return rv;
       }
       fail_kind(e->line, "type", "I can only slice a list or text with [a:b].");
@@ -3469,6 +3907,26 @@ static void learn_loop(Env *be, const char *n1, const char *n2) {
   free(t1);
 }
 
+/* target[index] = value (or += ...) on values: the one rule, used by the interpreter and by compiled tasks */
+static void indexset_vals(Value c, Value ix, Value val, TokType setop, int line) {
+  if (c.type == V_LIST) {
+    if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a list position must be a number, but you used %s.", d); fail_kind(line, "type", m); }
+    if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a list position must be a whole number, but you used %g.", ix.num); fail_kind(line, "type", m); }
+    int len = c.list ? c.list->n : 0; long long i = (long long)ix.num, at = i < 0 ? i + len : i;   /* set xs[-1] = ... targets the last item */
+    if (!c.list || at < 0 || at >= len) { char m[220]; if (len == 0) snprintf(m, sizeof m, "you tried to set position %lld, but this list is empty.", i); else snprintf(m, sizeof m, "position %lld doesn't exist \xE2\x80\x94 this list has %d item%s (use 0 to %d, or -1 to -%d from the end).", i, len, len == 1 ? "" : "s", len - 1, len); fail_kind(line, "index", m); }
+    if (setop) val = apply_arith(setop, c.list->items[at], val, line);   /* xs[i] += e */
+    c.list->items[at] = val;
+  } else if (c.type == V_MAP) {
+    if (ix.type != V_STR) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a map key must be text, but you used %s.", d); fail_kind(line, "type", m); }
+    if (!c.map) fail(line, "this map isn't ready to set into.");
+    if (setop) {
+      int mi = map_index(c.map, ix.str);
+      if (mi < 0) { const char *sug = nearest_map_key(c.map, ix.str); if (sug) fail_map_key(line, c, ix.str ? ix.str : "", sug); else { char km[240]; snprintf(km, sizeof km, "can't update \"%s\" \xE2\x80\x94 this map has no such key yet.", ix.str ? ix.str : ""); fail_kind(line, "key", km); } }
+      val = apply_arith(setop, c.map->vals[mi], val, line);
+    }
+    map_set(c.map, ix.str, val);
+  } else { char m[160]; snprintf(m, sizeof m, "I can only set inside a list or a map with [ ], but this is %s.", type_name(c)); fail_kind(line, "type", m); }
+}
 static void exec(Stmt *s, Env *env) {
   /* a safe point: between statements every live value is a root. Inline the common
      no-collect case (just a load + compare) so non-allocating loops pay almost nothing. */
@@ -3512,7 +3970,7 @@ static void exec(Stmt *s, Env *env) {
     }
     case S_SHOW: {
       if (g_learn) { learn_show(s, env); break; }
-      for (int i = 0; i < s->nvalues; i++) { if (i) fputc(' ', stdout); char *t = stringify(eval(s->values[i], env)); fputs(t, stdout); }
+      for (int i = 0; i < s->nvalues; i++) { if (i) fputc(' ', stdout); char *t = stringify(eval(s->values[i], env)); fputs(t, stdout); free(t); }
       fputc('\n', stdout); break;
     }
     case S_LEARN: g_learn = s->is_public; break;
@@ -3654,7 +4112,7 @@ static void exec(Stmt *s, Env *env) {
           exec_block(s->body, s->nbody, be); if (returning) break; if (g_loopctl) { int stop = g_loopctl == 2; g_loopctl = 0; if (stop) break; } }
       } else if (it.type == V_MAP) {
         int len = it.map ? it.map->n : 0;
-        for (int i = 0; i < len; i++) { Env *be = env_new(env); env_define(be, s->name, vstr_take(dup_str(it.map->keys[i])));
+        for (int i = 0; i < len && i < it.map->n; i++) { Env *be = env_new(env); env_define(be, s->name, vstr(it.map->keys[i]));
           if (s->name2) env_define(be, s->name2, it.map->vals[i]);
           learn_loop(be, s->name, s->name2);
           exec_block(s->body, s->nbody, be); if (returning) break; if (g_loopctl) { int stop = g_loopctl == 2; g_loopctl = 0; if (stop) break; } }
@@ -3665,7 +4123,7 @@ static void exec(Stmt *s, Env *env) {
           for (; k < cl && p[i + k]; k++) ch[k] = p[i + k];
           ch[k] = 0;
           Env *be = env_new(env);
-          if (s->name2) { env_define(be, s->name, vnum((double)ci)); env_define(be, s->name2, vstr_take(dup_str(ch))); } else env_define(be, s->name, vstr_take(dup_str(ch)));
+          if (s->name2) { env_define(be, s->name, vnum((double)ci)); env_define(be, s->name2, vchar(ch)); } else env_define(be, s->name, vchar(ch));
           learn_loop(be, s->name, s->name2);
           exec_block(s->body, s->nbody, be); if (returning) break; if (g_loopctl) { int stop = g_loopctl == 2; g_loopctl = 0; if (stop) { i += k ? k : 1; break; } }
           i += k ? k : 1;
@@ -3676,23 +4134,7 @@ static void exec(Stmt *s, Env *env) {
     case S_INDEXSET: {
       Value c = eval(s->target, env);                  /* the list/map to set into (a reference) */
       Value ix = eval(s->index, env), val = eval(s->expr, env);
-      if (c.type == V_LIST) {
-        if (ix.type != V_NUM) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a list position must be a number, but you used %s.", d); fail_kind(s->line, "type", m); }
-        if (ix.num != (double)(long long)ix.num) { char m[160]; snprintf(m, sizeof m, "a list position must be a whole number, but you used %g.", ix.num); fail_kind(s->line, "type", m); }
-        int len = c.list ? c.list->n : 0; long long i = (long long)ix.num, at = i < 0 ? i + len : i;   /* set xs[-1] = ... targets the last item */
-        if (!c.list || at < 0 || at >= len) { char m[220]; if (len == 0) snprintf(m, sizeof m, "you tried to set position %lld, but this list is empty.", i); else snprintf(m, sizeof m, "position %lld doesn't exist \xE2\x80\x94 this list has %d item%s (use 0 to %d, or -1 to -%d from the end).", i, len, len == 1 ? "" : "s", len - 1, len); fail_kind(s->line, "index", m); }
-        if (s->setop) val = apply_arith(s->setop, c.list->items[at], val, s->line);   /* xs[i] += e */
-        c.list->items[at] = val;
-      } else if (c.type == V_MAP) {
-        if (ix.type != V_STR) { char m[160], d[96]; val_describe(ix, d, sizeof d); snprintf(m, sizeof m, "a map key must be text, but you used %s.", d); fail_kind(s->line, "type", m); }
-        if (!c.map) fail(s->line, "this map isn't ready to set into.");
-        if (s->setop) {
-          int mi = map_index(c.map, ix.str);
-          if (mi < 0) { const char *sug = nearest_map_key(c.map, ix.str); if (sug) fail_map_key(s->line, c, ix.str ? ix.str : "", sug); else { char km[240]; snprintf(km, sizeof km, "can't update \"%s\" \xE2\x80\x94 this map has no such key yet.", ix.str ? ix.str : ""); fail_kind(s->line, "key", km); } }
-          val = apply_arith(s->setop, c.map->vals[mi], val, s->line);
-        }
-        map_set(c.map, ix.str, val);
-      } else { char m[160]; snprintf(m, sizeof m, "I can only set inside a list or a map with [ ], but this is %s.", type_name(c)); fail_kind(s->line, "type", m); }
+      indexset_vals(c, ix, val, s->setop, s->line);
       break;
     }
     case S_STOP: g_loopctl = 2; break;   /* end the loop now */
@@ -3702,8 +4144,8 @@ static void exec(Stmt *s, Env *env) {
       Value m = eval(s->expr, env);
       if (m.type == V_MAP) {                               /* fail <map>: the map IS the error - carry it whole */
         if (m.map) {
-          if (map_index(m.map, "message") < 0) map_set(m.map, "message", vstr_take(dup_str("(no message)")));
-          if (map_index(m.map, "kind")    < 0) map_set(m.map, "kind",    vstr_take(dup_str("fail")));
+          if (map_index(m.map, "message") < 0) map_set(m.map, "message", vstr("(no message)"));
+          if (map_index(m.map, "kind")    < 0) map_set(m.map, "kind",    vstr("fail"));
           if (map_index(m.map, "line")    < 0) map_set(m.map, "line",    vnum((double)s->line));
         }
         g_fail_override = m; g_have_fail_override = 1;
@@ -3736,6 +4178,314 @@ static void exec(Stmt *s, Env *env) {
     }
   }
 }
+
+/* ------------------------------------------------------- compiled tasks (experimental)
+   `sprout compile` writes C for the top-level tasks it understands. That C file includes this
+   source, so the program it builds is this interpreter plus native versions of those tasks. The
+   two live side by side:
+     - a task the compiler did not understand keeps running here, interpreted;
+     - inside a native task, anything unusual (an expression kind the compiler does not emit, a
+       type being created, a name that turns out not to be a task, a wrong number of inputs) is
+       handed to eval() with the task's variables copied into a scope, so the result and the
+       error text are the interpreter's own;
+     - the value-level rules (binary_vals, index_vals, indexset_vals, call_builtin_vals) are the
+       same functions the interpreter uses.
+   A native task is bound to a loaded file only when the hash of that file's syntax tree equals
+   the hash stored when it was compiled; a file that changed since simply runs interpreted.
+   Native code keeps a task's variables in arrays on the C stack. Their address is stored in
+   `aot_sink`, so the C compiler must keep them in memory across calls, where the collector's
+   stack scan finds them. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define AOT_FN static __attribute__((unused))
+#else
+#  define AOT_FN static
+#endif
+typedef void (*AotFn)(Value *ret, Value *args, Env *home);
+typedef struct { const char *name; int line, nparams; AotFn fn; Expr ***nodes; int *tix; } AotTask;   /* fn NULL: known task, not compiled */
+typedef struct { unsigned long long hash; const char *label; AotTask *tasks; int ntasks; int bound; } AotFile;
+static AotFile *aot_files = NULL; static int aot_nfiles = 0;
+static int aot_off = 0;                               /* learn mode can be switched on by a file the compiler never saw: nothing runs native */
+static int aot_dyn = 0;                               /* a file the compiler never saw was loaded: take no static shortcuts */
+static void *volatile aot_sink;
+#define AOT_POLL() do { if (gc_stack_bottom && (gc_bytes > gc_threshold || gc_stress)) gc_collect(); } while (0)
+
+/* One walk over a syntax tree, used three ways: to hash a file (binding), to number the
+   expressions of a task (so native code can name a node), and to collect names for the compiler. */
+typedef struct {
+  unsigned long long h; int nexpr; Expr **nodes; int number; int has_lambda, has_learn; int collect;
+  const char **makes; int nmakes, capmakes; const char **uses; int nuses, capuses; const char **types; int ntypes, captypes;
+} AotWalk;
+static void aw_bytes(AotWalk *w, const void *p, size_t n) { const unsigned char *b = (const unsigned char *)p; for (size_t i = 0; i < n; i++) { w->h ^= b[i]; w->h *= 1099511628211ULL; } }
+static void aw_int(AotWalk *w, long long v) { aw_bytes(w, &v, sizeof v); }
+static void aw_str(AotWalk *w, const char *s) { if (s) aw_bytes(w, s, strlen(s)); aw_int(w, s ? 1 : 0); }
+static void aw_name(const char ***arr, int *n, int *cap, const char *s) {
+  if (!s) return;
+  if (*n >= *cap) { *cap = *cap ? *cap * 2 : 16; *arr = (const char **)realloc((void *)*arr, (size_t)*cap * sizeof(char *)); if (!*arr) fail(0, "ran out of memory."); }
+  (*arr)[(*n)++] = s;
+}
+static void aot_walk_stmts(Stmt **list, int n, AotWalk *w);
+static void aot_walk_expr(Expr *e, AotWalk *w) {
+  if (!e) { aw_int(w, -1); return; }
+  if (w->number) { e->aot_id = w->nexpr; if (w->nodes) w->nodes[w->nexpr] = e; }
+  w->nexpr++;
+  aw_int(w, e->kind); aw_bytes(w, &e->num, sizeof e->num); aw_str(w, e->str); aw_int(w, e->boolean); aw_str(w, e->name); aw_str(w, e->module);
+  aw_int(w, e->op); aw_int(w, e->line); aw_int(w, e->nargs);
+  aot_walk_expr(e->left, w); aot_walk_expr(e->right, w); aot_walk_expr(e->operand, w);
+  for (int i = 0; e->args && i < e->nargs; i++) { if (e->keys) aw_str(w, e->keys[i]); aot_walk_expr(e->args[i], w); }
+  aot_walk_expr(e->target, w); aot_walk_expr(e->index, w);
+  if (e->kind == E_LAMBDA) {
+    w->has_lambda = 1;
+    TaskDef *t = e->lambda;
+    if (t) {
+      aw_int(w, t->nparams); aw_str(w, t->rettype);
+      for (int i = 0; i < t->nparams; i++) { aw_str(w, t->params[i]); aw_str(w, t->ptypes ? t->ptypes[i] : NULL); aot_walk_expr(t->defaults ? t->defaults[i] : NULL, w); }
+      aot_walk_stmts(t->body, t->nbody, w);
+    }
+  }
+}
+static void aot_walk_stmt(Stmt *s, AotWalk *w) {
+  if (!s) { aw_int(w, -2); return; }
+  aw_int(w, s->kind); aw_str(w, s->name); aw_str(w, s->name2); aw_str(w, s->type_ann); aw_str(w, s->rettype);
+  aw_int(w, s->nvalues); aw_int(w, s->nbranches); aw_int(w, s->notherwise); aw_int(w, s->narms); aw_int(w, s->nbody); aw_int(w, s->nparams);
+  aw_int(w, s->is_interface); aw_int(w, s->nimpl); aw_int(w, s->setop); aw_int(w, s->is_public); aw_int(w, s->line);
+  for (int i = 0; s->params && i < s->nparams; i++) aw_str(w, s->params[i]);
+  for (int i = 0; s->ptypes && i < s->nparams; i++) aw_str(w, s->ptypes[i]);
+  for (int i = 0; s->implements && i < s->nimpl; i++) aw_str(w, s->implements[i]);
+  if (s->kind == S_LEARN) w->has_learn = 1;
+  if (w->collect) {
+    if (s->kind == S_MAKE) { aw_name(&w->makes, &w->nmakes, &w->capmakes, s->name); for (int i = 0; s->params && i < s->nparams; i++) aw_name(&w->makes, &w->nmakes, &w->capmakes, s->params[i]); }
+    if (s->kind == S_USE)  aw_name(&w->uses, &w->nuses, &w->capuses, s->name);
+    if (s->kind == S_TYPE) aw_name(&w->types, &w->ntypes, &w->captypes, s->name);
+  }
+  aot_walk_expr(s->expr, w);
+  { int nv = (s->kind == S_TYPE) ? s->nparams : s->nvalues;      /* a type keeps its field defaults in `values`, one per field */
+    for (int i = 0; s->values && i < nv; i++) aot_walk_expr(s->values[i], w); }
+  for (int i = 0; s->branches && i < s->nbranches; i++) { aot_walk_expr(s->branches[i].cond, w); aw_int(w, s->branches[i].nbody); aot_walk_stmts(s->branches[i].body, s->branches[i].nbody, w); }
+  aot_walk_stmts(s->otherwise, s->notherwise, w);
+  for (int i = 0; s->arms && i < s->narms; i++) {
+    MatchArm *a = &s->arms[i];
+    aw_int(w, a->patkind); aw_int(w, a->nnames); aw_int(w, a->nbody);
+    for (int k = 0; a->names && k < a->nnames; k++) aw_str(w, a->names[k]);
+    aot_walk_expr(a->lit, w); aot_walk_stmts(a->body, a->nbody, w);
+  }
+  aot_walk_expr(s->count, w);
+  aot_walk_stmts(s->body, s->nbody, w);
+  for (int i = 0; s->pdefaults && i < s->nparams; i++) aot_walk_expr(s->pdefaults[i], w);
+  aot_walk_expr(s->target, w); aot_walk_expr(s->index, w);
+}
+static void aot_walk_stmts(Stmt **list, int n, AotWalk *w) { for (int i = 0; list && i < n; i++) aot_walk_stmt(list[i], w); }
+static unsigned long long aot_hash_prog(Stmt **prog, int n) {
+  AotWalk w; memset(&w, 0, sizeof w); w.h = 1469598103934665603ULL;
+  aw_int(&w, n); aot_walk_stmts(prog, n, &w);
+  return w.h;
+}
+
+/* A file's tasks were just registered: if the compiler saw exactly this file, switch its
+   compiled tasks to their native versions. Called after every register_top() loop. */
+static void aot_bind(Stmt **prog, int n, int fileid) {
+  if (!aot_nfiles || aot_off) return;                 /* an ordinary interpreter: nothing was compiled in */
+  AotWalk hw; memset(&hw, 0, sizeof hw); hw.h = 1469598103934665603ULL;
+  aw_int(&hw, n); aot_walk_stmts(prog, n, &hw);       /* the same walk aot_hash_prog makes, kept for has_learn */
+  unsigned long long h = hw.h;
+  for (int f = 0; f < aot_nfiles; f++) {
+    AotFile *af = &aot_files[f];
+    if (af->bound || af->hash != h) continue;
+    af->bound = 1;
+    for (int k = 0; k < af->ntasks; k++) {
+      AotTask *at = &af->tasks[k];
+      for (int i = 0; i < ntasks; i++) {
+        TaskDef *t = &tasks[i];
+        if (t->fileid != fileid || strcmp(t->name, at->name) != 0 || t->line != at->line || t->nparams != at->nparams) continue;
+        *at->tix = i;
+        if (at->fn) {
+          AotWalk c; memset(&c, 0, sizeof c); c.number = 1;
+          aot_walk_stmts(t->body, t->nbody, &c);                        /* count this task's expressions... */
+          Expr **nodes = (Expr **)malloc(((size_t)c.nexpr + 1) * sizeof(Expr *));
+          if (!nodes) fail(0, "ran out of memory.");
+          c.nexpr = 0; c.nodes = nodes;
+          aot_walk_stmts(t->body, t->nbody, &c);                        /* ...then list them in the compiler's order */
+          *at->nodes = nodes;
+          t->native = at->fn;
+        }
+        break;
+      }
+    }
+    return;
+  }
+  aot_dyn = 1;
+  if (hw.has_learn) {                                 /* this file can switch learn mode on, and learn mode narrates every step:
+                                                         from here on everything runs interpreted */
+    for (int i = 0; i < ntasks; i++) tasks[i].native = NULL;
+    aot_off = 1;
+  }
+}
+
+#ifdef SPROUT_AOT_STATS                              /* test builds only: prove that native code really ran */
+static unsigned long long aot_ncalls = 0;
+static void aot_stats(void) { fprintf(stderr, "[aot] native calls: %llu\n", aot_ncalls); }
+#  define AOT_COUNT() (aot_ncalls++)
+#else
+#  define AOT_COUNT() ((void)0)
+#endif
+/* Run a native task: the bookkeeping run_task() does for an interpreted one (depth limit,
+   traceback frame, which file the body belongs to, the declared result type). */
+AOT_FN Value aot_enter_call(TaskDef *t, AotFn fn, Value *args, int line) {
+  AOT_COUNT();
+  if (++call_depth > MAX_DEPTH) fail(line, "this went too deep \xE2\x80\x94 a task may be calling itself with no way to stop.");
+  if (stack_too_deep()) fail(line, "this is nested too deeply.");
+  g_frames[call_depth].name = t->name; g_frames[call_depth].line = line;
+  int saved_fid = cur_fileid; cur_fileid = t->fileid;
+  Env *saved_fe = cur_file_env; cur_file_env = t->file_env;
+  const char *rettype = t->rettype;                   /* read now: `tasks` can move if the body loads a module */
+  Value result; fn(&result, args, t->home);
+  if (rettype) check_type(result, rettype, line, "the result");
+  cur_fileid = saved_fid; cur_file_env = saved_fe;
+  call_depth--;
+  return result;
+}
+/* The same for a call between two compiled tasks of one file: the file, its scope and its
+   variables stay as they are, so only the depth limit and the traceback frame remain. A macro,
+   so the call is direct. */
+#define AOT_CALL_SAME(d_, nm_, fn_, args_, home_, ln_) do { \
+    AOT_COUNT(); \
+    if (++call_depth > MAX_DEPTH) fail((ln_), "this went too deep \xE2\x80\x94 a task may be calling itself with no way to stop."); \
+    if (stack_too_deep()) fail((ln_), "this is nested too deeply."); \
+    g_frames[call_depth].name = (nm_); g_frames[call_depth].line = (ln_); \
+    fn_((d_), (args_), (home_)); \
+    call_depth--; \
+  } while (0)
+/* Generated code hands values around by address, never by value: a C compiler keeps a hidden
+   stack copy of each by-value struct at each call site, and those copies made a native frame
+   grow with the number of statements. The by-value rules are called from these small functions
+   (kept out of line, so their copies live in THEIR frames, for the length of one call). */
+#define AOT_OUT GC_NOINLINE AOT_FN
+#define AOT_NUM(d, x)  do { double x_ = (x); (d).type = V_NUM; (d).num = x_; } while (0)
+#define AOT_BOOL(d, x) do { int x_ = (x); (d).type = V_BOOL; (d).str = NULL; (d).boolean = x_; } while (0)
+#define AOT_NONE(d)    do { (d).type = V_NONE; (d).str = NULL; } while (0)
+#define AOT_STR(d, s)  do { (d).type = V_STR; (d).str = (char *)(s); } while (0)
+#define AOT_LIST(d)    do { SList *l_ = list_new(); (d).type = V_LIST; (d).list = l_; } while (0)
+#define AOT_MAP(d)     do { SMap *m_ = map_new(); (d).type = V_MAP; (d).map = m_; } while (0)
+AOT_OUT void aot_bin(Value *d, TokType op, const Value *l, const Value *r, int line) { *d = binary_vals(op, *l, *r, line); }
+AOT_OUT int  aot_bin_truthy(TokType op, const Value *l, const Value *r, int line) { return is_truthy(binary_vals(op, *l, *r, line)); }
+AOT_OUT void aot_arith(Value *d, TokType op, const Value *l, const Value *r, int line) { *d = apply_arith(op, *l, *r, line); }
+AOT_OUT void aot_index(Value *d, const Value *c, const Value *ix, int line) { *d = index_vals(*c, *ix, line); }
+AOT_OUT void aot_indexset(const Value *c, const Value *ix, const Value *v, TokType op, int line) { indexset_vals(*c, *ix, *v, op, line); }
+AOT_OUT void aot_push(SList *l, const Value *v) { list_push(l, *v); }
+AOT_OUT void aot_map_record(Value *d, MapShape **cache, const char *const *keys, int n) {   /* a record for a literal with these n distinct keys */
+  if (!*cache) *cache = shape_get((char **)keys, n);
+  SMap *m = map_new_shaped(*cache);
+  d->type = V_MAP; d->map = m;
+}
+/* m["key"] with the key written in the program. The result is index_vals' own; afterwards, if m is a
+   record that has the key, its shape and the key's position are remembered for the next read here:
+   every record of that shape has the key at that position. */
+AOT_OUT void aot_index_key(Value *d, const Value *c, const char *key, int line, MapShape **shape, int *pos) {
+  Value ix, m = *c;                                   /* a copy: d may be the same slot as c */
+  if (m.type == V_MAP && m.map && m.map->shape) {     /* a record: one search; a hit is index_vals' answer, and is remembered */
+    int i = map_index(m.map, key);
+    if (i >= 0) { *shape = m.map->shape; *pos = i; *d = m.map->vals[i]; return; }
+  }
+  ix.type = V_STR; ix.str = (char *)key;
+  *d = index_vals(m, ix, line);
+}
+AOT_OUT void aot_mapset(SMap *m, const char *k, const Value *v) { map_set(m, k, *v); }
+AOT_OUT void aot_show(const Value *v) { char *t = stringify(*v); fputs(t, stdout); free(t); }
+AOT_OUT void aot_echo(const Value *v) { if (repl_echo && v->type != V_NONE) printf("%s\n", stringify(*v)); }
+AOT_OUT void aot_check(const Value *v, const char *tn, int line, const char *what) { check_type(*v, tn, line, what); }
+AOT_OUT void aot_callv(Value *d, TaskDef *t, Value *args, int n, int line) { *d = call_task_vals(t, args, n, line); }
+static int aot_arity_ok(TaskDef *t, int got) {
+  int req = t->nparams;
+  if (t->defaults) while (req > 0 && t->defaults[req - 1]) req--;
+  return got >= req && got <= t->nparams;
+}
+/* a call found by name inside a native task. kind 0: let the interpreter evaluate the whole call
+   (it raises the right error, creates the object, ...); 1: a task; 2: a builtin; 3: a task the
+   compiler already pinned down (set by the generated code, never here). */
+typedef struct { int kind; TaskDef *t; } AotCallee;
+AOT_OUT void aot_resolve(AotCallee *c, Env *home, Value *local, Expr *site, int look_global) {
+  c->kind = 0; c->t = NULL;
+  const char *name = site->name;
+  Value *fv = local ? local : (look_global ? env_find(home, name) : NULL);
+  if (fv && fv->type == V_TASK) c->t = fv->task;      /* a task held in a variable */
+  else if (type_find(name)) return;                   /* TypeName(...) makes an object: interpreter */
+  else c->t = task_find(name);
+  if (c->t) { if (aot_arity_ok(c->t, site->nargs)) c->kind = 1; return; }
+  if (expr_is_builtin(site) && !(g_sandbox && builtin_blocked(name)) && site->nargs <= 16) c->kind = 2;
+}
+AOT_FN TaskDef *aot_resolve_module(Env *home, Expr *site, int look_var) {
+  if (look_var && env_find(home, site->module)) return NULL;   /* a variable of that name: method-call syntax */
+  if (!has_use(cur_fileid, site->module)) return NULL;
+  ModNS *mod = modns_get(site->module);
+  if (!mod) return NULL;
+  TaskDef *t = task_find_public(mod->fileid, site->name);
+  if (!t || !aot_arity_ok(t, site->nargs)) return NULL;
+  return t;
+}
+AOT_OUT void aot_argcheck(AotCallee *c, int i, const Value *v, int line) {
+  if (c->kind == 1 && c->t->ptypes && c->t->ptypes[i]) { char w[96]; snprintf(w, sizeof w, "the input '%s'", c->t->params[i]); check_type(*v, c->t->ptypes[i], line, w); }
+}
+AOT_OUT void aot_invoke(Value *d, AotCallee *c, Expr *site, Value *args) {
+  if (c->kind == 2) *d = call_builtin_vals(site, args);
+  else *d = call_task_vals(c->t, args, site->nargs, site->line);
+}
+/* the task's visible variables, copied into a scope the interpreter can use */
+static Env *aot_scope(Env *home, int n, const char *const *names, const int *slots, Value *L) {
+  Env *env = env_new(home);
+  if (n > env->cap) {                                 /* the names are distinct by construction: fill the scope directly, without env_define's search per name */
+    Var *nv = (Var *)malloc((size_t)n * sizeof(Var));
+    if (!nv) fail(0, "ran out of memory.");
+    gc_bytes += (size_t)(n - env->cap) * sizeof(Var);
+    env->vars = nv; env->cap = n;
+  }
+  for (int i = 0; i < n; i++) { env->vars[i].name = (char *)names[i]; env->vars[i].val = L[slots[i]]; }
+  env->n = n;
+  return env;
+}
+AOT_OUT void aot_interp(Value *d, Expr *e, Env *home, int n, const char *const *names, const int *slots, Value *L) {
+  *d = eval(e, aot_scope(home, n, names, slots, L));
+}
+/* a file-level variable, found once and then remembered by its position */
+AOT_FN Value *aot_gvar(Env *home, const char *name, int *cache) {
+  if (*cache < home->n && STREQ(home->vars[*cache].name, name)) return &home->vars[*cache].val;
+  for (Env *e = home; e; e = e->parent)
+    for (int i = 0; i < e->n; i++) if (STREQ(e->vars[i].name, name)) { if (e == home) *cache = i; return &e->vars[i].val; }
+  return NULL;
+}
+AOT_OUT void aot_set_missing(const char *name, const Value *v, int line, Env *home, int n, const char *const *names, const int *slots, Value *L) {
+  env_assign(aot_scope(home, n, names, slots, L), name, *v, line);   /* raises "I can't set ... never made", with the usual suggestion */
+}
+/* `for each` over a list, a map or text: the same steps exec() takes, one item per call */
+typedef struct { Value it; int i, len; long long ci; } AotIter;
+AOT_FN void aot_iter_init(AotIter *x, const Value *itp, int line) {
+  Value it = *itp;
+  x->it = it; x->i = 0; x->len = 0; x->ci = 0;
+  if (it.type == V_LIST) x->len = it.list ? it.list->n : 0;       /* snapshot: appending inside the loop won't extend it */
+  else if (it.type == V_MAP) x->len = it.map ? it.map->n : 0;
+  else if (it.type != V_STR) fail(line, "I can only loop over a list, a map, or text with 'for each'.");
+}
+AOT_FN int aot_iter_next(AotIter *x, Value *a, Value *b) {
+  if (x->it.type == V_LIST) {
+    if (x->i >= x->len) return 0;
+    if (b) { *a = vnum(x->i); *b = x->it.list->items[x->i]; } else *a = x->it.list->items[x->i];
+    x->i++; return 1;
+  }
+  if (x->it.type == V_MAP) {
+    if (x->i >= x->len || x->i >= x->it.map->n) return 0;   /* also stop where the map now ends: the body may have removed keys */
+    *a = vstr(x->it.map->keys[x->i]);
+    if (b) *b = x->it.map->vals[x->i];
+    x->i++; return 1;
+  }
+  { const char *p = x->it.str ? x->it.str : "";
+    if (!p[x->i]) return 0;
+    int cl = utf8_clen((unsigned char)p[x->i]); char ch[5]; int k = 0;      /* one whole UTF-8 character per step */
+    for (; k < cl && p[x->i + k]; k++) ch[k] = p[x->i + k];
+    ch[k] = 0;
+    if (b) { *a = vnum((double)x->ci); *b = vchar(ch); } else *a = vchar(ch);
+    x->ci++; x->i += k ? k : 1; return 1; }
+}
+#ifdef SPROUT_AOT
+static void aot_register(void);                      /* defined by the generated file: points aot_files at its table */
+#endif
 
 /* --------------------------------------------------------------------- main */
 static char *read_file(const char *path, int *out_len) {
@@ -3794,6 +4544,7 @@ static void run_snippet(const char *src) {
   tokenize(src, (int)strlen(src));
   int n; Stmt **prog = parse_program(&n);
   for (int i = 0; i < n; i++) register_top(prog[i], cur_fileid, cur_file_env);
+  aot_bind(prog, n, cur_fileid);
   exec_block(prog, n, cur_file_env);
   returning = 0; g_loopctl = 0;   /* don't let a stray flag carry over to the next snippet */
 }
@@ -4321,6 +5072,7 @@ static void load_module(const char *name) {
   cur_fileid = ++g_next_fileid; cur_file_env = fe;
   { char *base = module_basename(path); modns_register(base, cur_fileid, fe); free(base); }   /* reachable as base.member */
   for (int i = 0; i < n; i++) register_top(prog[i], cur_fileid, fe);
+  aot_bind(prog, n, cur_fileid);
   exec_block(prog, n, fe);
   returning = 0;                 /* a module's top-level `give` (if any) doesn't return to the user */
   cur_fileid = prevfid; cur_file_env = prevfe;
@@ -4376,6 +5128,7 @@ static void run_test_file(const char *path) {
   cur_fileid = ++g_next_fileid; cur_file_env = fe;
   { char *base = module_basename(path); modns_register(base, cur_fileid, fe); free(base); }
   for (int i = 0; i < n; i++) register_top(prog[i], cur_fileid, fe);
+  aot_bind(prog, n, cur_fileid);
   exec_block(prog, n, fe);
   returning = 0;
   cur_fileid = pf; cur_file_env = pe; g_current_file = prev;
@@ -4707,8 +5460,1003 @@ static void detect_stack_budget(void) {
 #endif
 }
 
+/* ------------------------------------------------------- sprout compile (experimental)
+   Writes the C file described at "compiled tasks" above. One function per task; the task's
+   variables are L[...], intermediate values are T[...]. */
+#include <stdarg.h>
+typedef struct { char *buf; size_t len, cap; } AotBuf;
+static void ab_put(AotBuf *b, const char *s, size_t n) {
+  if (b->len + n + 1 > b->cap) { b->cap = (b->len + n + 1) * 2 + 256; b->buf = (char *)realloc(b->buf, b->cap); if (!b->buf) fail(0, "ran out of memory."); }
+  memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = 0;
+}
+static void ab_printf(AotBuf *b, const char *fmt, ...) {
+  char tmp[4096]; va_list ap; va_start(ap, fmt); int n = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+  if (n < 0) return;
+  if ((size_t)n < sizeof tmp) { ab_put(b, tmp, (size_t)n); return; }
+  char *big = (char *)malloc((size_t)n + 1); if (!big) fail(0, "ran out of memory.");
+  va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
+  ab_put(b, big, (size_t)n); free(big);
+}
+static void ab_cstr(AotBuf *b, const char *s) {       /* s as a C string literal, split so no single piece is long */
+  int col = 0;
+  ab_put(b, "\"", 1);
+  for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+    if (col >= 480) { ab_put(b, "\" \"", 3); col = 0; }
+    if (*p == '"' || *p == '\\') { char t[3]; t[0] = '\\'; t[1] = (char)*p; t[2] = 0; ab_put(b, t, 2); }
+    else if (*p >= 32 && *p < 127 && *p != '?') ab_put(b, (const char *)p, 1);
+    else { char t[8]; snprintf(t, sizeof t, "\\%03o", (unsigned)*p); ab_put(b, t, 4); }
+    col++;
+  }
+  ab_put(b, "\"", 1);
+}
+typedef struct {
+  AotBuf body, decl;                 /* the function's statements; file-level statics they need */
+  const char *why;                   /* why this task is left to the interpreter (NULL = compiled) */
+  struct { const char *name; int slot; } vis[256]; int nvis, env_base;   /* variables in sight, innermost last; where the current scope starts */
+  int nlocals, ntemp, maxtemp, loop_depth;
+  int bases[64], nbases;             /* where each enclosing scope starts in vis[], outermost first */
+  int ncal, maxcal, niter, maxiter, nrep, maxrep, depth;   /* slots in use / needed: C[] callee records, I[] loop iterators, R[] repeat counters; block nesting */
+  int *uid;
+  int fi, ti;
+  const char **file_makes; int nfile_makes; const char **world_types; int nworld_types;
+  Stmt **ftasks; int nftasks; const int *fok;      /* this file's tasks; which of them are compiled (NULL on the first pass) */
+} AotGen;
+static int ag_in(const char **arr, int n, const char *s) { for (int i = 0; i < n; i++) if (!strcmp(arr[i], s)) return 1; return 0; }
+static int ag_lookup(AotGen *g, const char *name) { for (int i = g->nvis - 1; i >= 0; i--) if (!strcmp(g->vis[i].name, name)) return g->vis[i].slot; return -1; }
+static int ag_temp(AotGen *g) { int t = g->ntemp++; if (g->ntemp > g->maxtemp) g->maxtemp = g->ntemp; return t; }
+static void ag_bind(AotGen *g, const char *name, int slot) {
+  for (int i = g->env_base; i < g->nvis; i++) if (!strcmp(g->vis[i].name, name)) { g->why = "a name is made twice in one scope (the interpreter reports that)"; return; }
+  if (g->nvis >= 256) { g->why = "more than 256 variables in sight"; return; }
+  g->vis[g->nvis].name = name; g->vis[g->nvis].slot = slot; g->nvis++;
+}
+/* the variables in sight right now, as two arrays the interpreter fallback can turn into a scope */
+static int ag_vislist(AotGen *g, int *count) {
+  int u = (*g->uid)++, n = 0;
+  AotBuf names = {0}, slots = {0};
+  for (int b = g->nbases - 1; b >= 0; b--) {       /* innermost scope first, each in the order its names were made: the order "did you mean" walks them */
+    int lo = g->bases[b], hi = b + 1 < g->nbases ? g->bases[b + 1] : g->nvis;
+    for (int i = lo; i < hi; i++) {
+      int shadowed = 0;
+      for (int j = hi; j < g->nvis; j++) if (!strcmp(g->vis[j].name, g->vis[i].name)) shadowed = 1;
+      if (shadowed) continue;
+      ab_cstr(&names, g->vis[i].name); ab_put(&names, ", ", 2);
+      ab_printf(&slots, "%d, ", g->vis[i].slot); n++;
+    }
+  }
+  ab_printf(&g->decl, "static const char *const aot_vn_%d[] = { %s0 };\nstatic const int aot_vs_%d[] = { %s0 };\n", u, names.buf ? names.buf : "", u, slots.buf ? slots.buf : "");
+  free(names.buf); free(slots.buf);
+  *count = n; return u;
+}
+static void ag_island(AotGen *g, Expr *e, const char *dst) {      /* let the interpreter evaluate this one expression */
+  int n, u = ag_vislist(g, &n);
+  ab_printf(&g->body, "aot_interp(&%s, aot_nd_%d_%d[%d], home, %d, aot_vn_%d, aot_vs_%d, L);\n", dst, g->fi, g->ti, e->aot_id, n, u, u);
+}
+static void ag_expr(AotGen *g, Expr *e, const char *dst);
+/* where e's value is: a variable is used in place, anything else lands in a fresh T[] */
+static void ag_val(AotGen *g, Expr *e, char *out) {
+  if (e->kind == E_VAR) { int s = ag_lookup(g, e->name); if (s >= 0) { snprintf(out, 32, "L[%d]", s); return; } }
+  snprintf(out, 32, "T[%d]", ag_temp(g)); ag_expr(g, e, out);
+}
+/* Generated code never passes a Value to a function or takes one back: it passes addresses
+   (aot_bin(&dst, op, &l, &r, line)). A C compiler keeps a hidden copy on the stack for every
+   by-value struct at every call site, and MSVC does not reuse those slots, so a native frame
+   grew with the number of statements and deep recursion ran out of stack before the
+   interpreter did. */
+/* an operand four ways: where it is, as a C double, the test "is it a number", and for a number
+   literal the statement that puts it into its slot (only the slow path needs it there) */
+typedef struct { char val[48], num[48], isnum[64], pre[96]; } AotOp;
+static void ag_op(AotGen *g, Expr *e, AotOp *o) {
+  o->pre[0] = 0;
+  if (e->kind == E_NUM && isfinite(e->num)) {                    /* a literal: used as a C constant on the fast path */
+    char num[40]; snprintf(num, sizeof num, "%.17g", e->num); if (!strpbrk(num, ".e")) strcat(num, ".0");
+    int t = ag_temp(g);
+    snprintf(o->val, sizeof o->val, "T[%d]", t); snprintf(o->num, sizeof o->num, "%s", num); strcpy(o->isnum, "1");
+    snprintf(o->pre, sizeof o->pre, "AOT_NUM(T[%d], %s); ", t, num);
+    return;
+  }
+  char a[32]; ag_val(g, e, a);
+  snprintf(o->val, sizeof o->val, "%s", a); snprintf(o->num, sizeof o->num, "%s.num", a); snprintf(o->isnum, sizeof o->isnum, "%s.type == V_NUM", a);
+}
+static const char *ag_cmp_fmt(TokType op) {                      /* two numbers compared: the same answers binary_vals gives */
+  switch (op) {
+    case T_LT: return "(%s < %s)"; case T_GT: return "(%s > %s)"; case T_LE: return "(!(%s > %s))"; case T_GE: return "(!(%s < %s))";
+    case T_EQEQ: return "(%s == %s)"; case T_BANGEQ: return "(!(%s == %s))"; default: return NULL;
+  }
+}
+/* a condition as a C int: a comparison of two numbers is decided in place */
+static void ag_cond(AotGen *g, Expr *e, char *out) {
+  const char *cf = e->kind == E_BINARY ? ag_cmp_fmt(e->op) : NULL;
+  if (cf) {
+    AotOp x, y; ag_op(g, e->left, &x); ag_op(g, e->right, &y);
+    char cmp[160]; snprintf(cmp, sizeof cmp, cf, x.num, y.num);
+    ab_printf(&g->body, "if (%s && %s) B = %s; else { %s%sB = aot_bin_truthy((TokType)%d, &%s, &%s, %d); }\n", x.isnum, y.isnum, cmp, x.pre, y.pre, (int)e->op, x.val, y.val, e->line);
+    snprintf(out, 96, "B"); return;
+  }
+  char a[32]; ag_val(g, e, a); snprintf(out, 96, "truthy_p(&%s)", a);
+}
+static int ag_args(AotGen *g, Expr *e, int ci) {                  /* each input into consecutive T[] slots, checked as it arrives */
+  int base = g->ntemp; g->ntemp += e->nargs; if (g->ntemp > g->maxtemp) g->maxtemp = g->ntemp;
+  for (int i = 0; i < e->nargs; i++) {
+    char d[32]; snprintf(d, sizeof d, "T[%d]", base + i);
+    ag_expr(g, e->args[i], d);
+    ab_printf(&g->body, "aot_argcheck(&C[%d], %d, &%s, %d);\n", ci, i, d, e->line);
+  }
+  return base;
+}
+static void ag_call(AotGen *g, Expr *e, const char *dst) {
+  int u = (*g->uid)++;
+  int slot = ag_lookup(g, e->name);
+  int look_global = slot < 0 && ag_in(g->file_makes, g->nfile_makes, e->name);
+  int sib = -1;
+  if (slot < 0 && !look_global && g->fok && !ag_in(g->world_types, g->nworld_types, e->name))
+    for (int i = 0; i < g->nftasks; i++) if (!strcmp(g->ftasks[i]->name, e->name)) {
+      Stmt *t = g->ftasks[i]; int typed = 0;
+      for (int k = 0; t->ptypes && k < t->nparams; k++) if (t->ptypes[k]) typed = 1;
+      if (g->fok[i] && t->nparams == e->nargs && !typed && !t->rettype) sib = i;   /* same file, same number of inputs, nothing to check, compiled: call it directly */
+      break;
+    }
+  int isb = 0;                                         /* the name can only be a builtin here: no variable, type or task of this file is called that */
+  if (slot < 0 && !look_global && sib < 0 && e->nargs <= 16 && is_builtin_name(e->name) && !ag_in(g->world_types, g->nworld_types, e->name)) {
+    isb = 1;
+    for (int i = 0; i < g->nftasks; i++) if (!strcmp(g->ftasks[i]->name, e->name)) isb = 0;
+  }
+  ab_printf(&g->decl, "static Expr aot_cs_%d = { .kind = E_CALL, .name = ", u); ab_cstr(&g->decl, e->name);
+  ab_printf(&g->decl, ", .line = %d, .nargs = %d };\n", e->line, e->nargs);
+  int ci = g->ncal++; if (g->ncal > g->maxcal) g->maxcal = g->ncal;
+  if (isb) ab_printf(&g->body, "if (!aot_dyn && !g_sandbox) { C[%d].kind = 2; C[%d].t = NULL; } else aot_resolve(&C[%d], home, NULL, &aot_cs_%d, 0);\n", ci, ci, ci, u);
+  else if (sib >= 0) ab_printf(&g->body, "if (!aot_dyn) { C[%d].kind = 3; C[%d].t = NULL; } else aot_resolve(&C[%d], home, NULL, &aot_cs_%d, 0);\n", ci, ci, ci, u);
+  else if (slot >= 0) ab_printf(&g->body, "aot_resolve(&C[%d], home, &L[%d], &aot_cs_%d, 0);\n", ci, slot, u);
+  else ab_printf(&g->body, "aot_resolve(&C[%d], home, NULL, &aot_cs_%d, %d);\n", ci, u, look_global);
+  ab_printf(&g->body, "if (C[%d].kind == 0) { ", ci); ag_island(g, e, dst); ab_printf(&g->body, "} else {\n");
+  int base = ag_args(g, e, ci);
+  if (sib >= 0) { ab_printf(&g->body, "if (C[%d].kind == 3) AOT_CALL_SAME(&%s, ", ci, dst); ab_cstr(&g->body, e->name);
+                  ab_printf(&g->body, ", aotf_%d_%d, &T[%d], home, %d); else aot_invoke(&%s, &C[%d], &aot_cs_%d, &T[%d]);\n", g->fi, sib, base, e->line, dst, ci, u, base); }
+  else ab_printf(&g->body, "aot_invoke(&%s, &C[%d], &aot_cs_%d, &T[%d]);\n", dst, ci, u, base);
+  ab_printf(&g->body, "}\n");
+  g->ncal--;
+}
+static void ag_modcall(AotGen *g, Expr *e, const char *dst) {     /* module.task(...) */
+  if (!strcmp(e->module, "super") || !strcmp(e->module, "system") || ag_lookup(g, e->module) >= 0) { ag_island(g, e, dst); return; }
+  int u = (*g->uid)++;
+  ab_printf(&g->decl, "static Expr aot_cs_%d = { .kind = E_CALL, .name = ", u); ab_cstr(&g->decl, e->name);
+  ab_printf(&g->decl, ", .module = "); ab_cstr(&g->decl, e->module);
+  ab_printf(&g->decl, ", .line = %d, .nargs = %d };\n", e->line, e->nargs);
+  int ci = g->ncal++; if (g->ncal > g->maxcal) g->maxcal = g->ncal;
+  ab_printf(&g->body, "C[%d].t = aot_resolve_module(home, &aot_cs_%d, %d); C[%d].kind = C[%d].t ? 1 : 0;\n", ci, u, ag_in(g->file_makes, g->nfile_makes, e->module), ci, ci);
+  ab_printf(&g->body, "if (C[%d].kind == 0) { ", ci); ag_island(g, e, dst); ab_printf(&g->body, "} else {\n");
+  int base = ag_args(g, e, ci);
+  ab_printf(&g->body, "aot_callv(&%s, C[%d].t, &T[%d], %d, %d);\n}\n", dst, ci, base, e->nargs, e->line);
+  g->ncal--;
+}
+static void ag_expr(AotGen *g, Expr *e, const char *dst) {
+  if (g->why) return;
+  int mark = g->ntemp; char a[32], b[32];
+  switch (e->kind) {
+    case E_NUM: {
+      char num[64];
+      if (isnan(e->num)) { g->why = "a number that is not a number"; break; }
+      if (isinf(e->num)) snprintf(num, sizeof num, "%sHUGE_VAL", e->num < 0 ? "-" : "");
+      else { snprintf(num, sizeof num, "%.17g", e->num); if (!strpbrk(num, ".e")) strcat(num, ".0"); }
+      ab_printf(&g->body, "AOT_NUM(%s, %s);\n", dst, num); break;
+    }
+    case E_STR:  ab_printf(&g->body, "AOT_STR(%s, ", dst); ab_cstr(&g->body, e->str); ab_printf(&g->body, ");\n"); break;
+    case E_BOOL: ab_printf(&g->body, "AOT_BOOL(%s, %d);\n", dst, e->boolean ? 1 : 0); break;
+    case E_NONE: ab_printf(&g->body, "AOT_NONE(%s);\n", dst); break;
+    case E_VAR: {
+      int s = ag_lookup(g, e->name);
+      if (s >= 0) { ab_printf(&g->body, "%s = L[%d];\n", dst, s); break; }
+      int u = (*g->uid)++;                               /* not ours: a file-level variable, a task used as a value, or a mistake */
+      ab_printf(&g->decl, "static int aot_gc_%d = 0;\n", u);
+      ab_printf(&g->body, "P = aot_gvar(home, "); ab_cstr(&g->body, e->name);
+      ab_printf(&g->body, ", &aot_gc_%d); if (P) %s = *P; else { ", u, dst); ag_island(g, e, dst); ab_printf(&g->body, "}\n");
+      break;
+    }
+    case E_UNARY:
+      ag_val(g, e->operand, a);
+      if (e->op == T_NOT) ab_printf(&g->body, "AOT_BOOL(%s, !truthy_p(&%s));\n", dst, a);
+      else ab_printf(&g->body, "if (%s.type != V_NUM) fail_kind(%d, \"type\", \"I can only put a minus sign in front of a number.\");\nAOT_NUM(%s, -%s.num);\n", a, e->line, dst, a);
+      break;
+    case E_LOGICAL:
+      ag_val(g, e->left, a);
+      if (e->op == T_AND) { ab_printf(&g->body, "if (truthy_p(&%s)) {\n", a); ag_val(g, e->right, b); ab_printf(&g->body, "AOT_BOOL(%s, truthy_p(&%s));\n} else { AOT_BOOL(%s, 0); }\n", dst, b, dst); }
+      else { ab_printf(&g->body, "if (truthy_p(&%s)) { AOT_BOOL(%s, 1); } else {\n", a, dst); ag_val(g, e->right, b); ab_printf(&g->body, "AOT_BOOL(%s, truthy_p(&%s));\n}\n", dst, b); }
+      break;
+    case E_COALESCE:
+      ag_val(g, e->left, a);
+      ab_printf(&g->body, "if (%s.type == V_NONE) {\n", a); ag_expr(g, e->right, dst); ab_printf(&g->body, "} else %s = %s;\n", dst, a);
+      break;
+    case E_BINARY: {
+      AotOp x, y; ag_op(g, e->left, &x); ag_op(g, e->right, &y);
+      const char *cf = ag_cmp_fmt(e->op), *ar = e->op == T_PLUS ? "+" : e->op == T_MINUS ? "-" : e->op == T_STAR ? "*" : NULL;
+      if (cf) {                                          /* both numbers: the same result the shared rule gives, without the call */
+        char cmp[160]; snprintf(cmp, sizeof cmp, cf, x.num, y.num);
+        ab_printf(&g->body, "if (%s && %s) { AOT_BOOL(%s, %s); } else ", x.isnum, y.isnum, dst, cmp);
+      } else if (ar) ab_printf(&g->body, "if (%s && %s) { AOT_NUM(%s, check_finite(%s %s %s, %d)); } else ", x.isnum, y.isnum, dst, x.num, ar, y.num, e->line);
+      ab_printf(&g->body, "{ %s%saot_bin(&%s, (TokType)%d, &%s, &%s, %d); }\n", x.pre, y.pre, dst, (int)e->op, x.val, y.val, e->line);
+      break;
+    }
+    case E_CALL: if (e->module) ag_modcall(g, e, dst); else ag_call(g, e, dst); break;
+    case E_LIST: {
+      int t = ag_temp(g);
+      ab_printf(&g->body, "AOT_LIST(T[%d]);\n", t);
+      for (int i = 0; i < e->nargs; i++) { int m2 = g->ntemp; ag_val(g, e->args[i], a); ab_printf(&g->body, "aot_push(T[%d].list, &%s);\n", t, a); g->ntemp = m2; }
+      ab_printf(&g->body, "%s = T[%d];\n", dst, t);
+      break;
+    }
+    case E_MAP: {
+      int t = ag_temp(g);
+      if (e->nargs > 0 && e->nargs <= MAP_RECORD_MAX) {    /* a small literal: a record, each value stored straight into its place */
+        const char *names[MAP_RECORD_MAX]; int at[MAP_RECORD_MAX], n = 0, u = (*g->uid)++;
+        for (int i = 0; i < e->nargs; i++) {
+          int j = 0;
+          while (j < n && strcmp(names[j], e->keys[i]) != 0) j++;
+          if (j == n) names[n++] = e->keys[i];
+          at[i] = j;
+        }
+        ab_printf(&g->decl, "static MapShape *aot_sh_%d;\nstatic const char *const aot_shk_%d[] = { ", u, u);
+        for (int j = 0; j < n; j++) { ab_cstr(&g->decl, names[j]); ab_printf(&g->decl, ", "); }
+        ab_printf(&g->decl, "0 };\n");
+        ab_printf(&g->body, "aot_map_record(&T[%d], &aot_sh_%d, aot_shk_%d, %d);\n", t, u, u, n);
+        for (int i = 0; i < e->nargs; i++) { int m2 = g->ntemp; ag_val(g, e->args[i], a); ab_printf(&g->body, "T[%d].map->vals[%d] = %s;\n", t, at[i], a); g->ntemp = m2; }
+        ab_printf(&g->body, "%s = T[%d];\n", dst, t);
+        break;
+      }
+      ab_printf(&g->body, "AOT_MAP(T[%d]);\n", t);
+      for (int i = 0; i < e->nargs; i++) { int m2 = g->ntemp; ag_val(g, e->args[i], a); ab_printf(&g->body, "aot_mapset(T[%d].map, ", t); ab_cstr(&g->body, e->keys[i]); ab_printf(&g->body, ", &%s);\n", a); g->ntemp = m2; }
+      ab_printf(&g->body, "%s = T[%d];\n", dst, t);
+      break;
+    }
+    case E_INDEX:
+      if (e->index->kind == E_STR) {                     /* m["key"]: remember where that key sits in a record of this shape */
+        int u = (*g->uid)++;
+        ag_val(g, e->target, a);
+        ab_printf(&g->decl, "static MapShape *aot_ics_%d; static int aot_icp_%d;\n", u, u);
+        ab_printf(&g->body, "if (%s.type == V_MAP && %s.map && %s.map->shape && %s.map->shape == aot_ics_%d) %s = %s.map->vals[aot_icp_%d]; else aot_index_key(&%s, &%s, ", a, a, a, a, u, dst, a, u, dst, a);
+        ab_cstr(&g->body, e->index->str);
+        ab_printf(&g->body, ", %d, &aot_ics_%d, &aot_icp_%d);\n", e->line, u, u);
+        break;
+      }
+      ag_val(g, e->target, a); ag_val(g, e->index, b);
+      ab_printf(&g->body, "aot_index(&%s, &%s, &%s, %d);\n", dst, a, b, e->line);
+      break;
+    default: ag_island(g, e, dst); break;                /* slices, ranges, comprehensions, obj.field, method calls */
+  }
+  g->ntemp = mark;
+}
+static void ag_stmt(AotGen *g, Stmt *s);
+static void ag_block(AotGen *g, Stmt **list, int n) {
+  int nvis = g->nvis, base = g->env_base, nb = g->nbases;
+  if (++g->depth > 30) g->why = "its blocks are nested more than 30 deep";   /* C compilers limit block nesting (MSVC: 127) */
+  if (block_binds_names(list, n)) { g->env_base = g->nvis; if (g->nbases < 64) g->bases[g->nbases++] = g->nvis; }   /* the interpreter gives such a block a scope of its own */
+  for (int i = 0; i < n && !g->why; i++) ag_stmt(g, list[i]);
+  g->nvis = nvis; g->env_base = base; g->nbases = nb; g->depth--;
+}
+/* when / orwhen / otherwise as a flat chain: each branch tests, runs and jumps to the end. (Nesting
+   one `else` per branch hit the C compiler's block-nesting limit at about 125 branches.) */
+static void ag_when(AotGen *g, Stmt *s) {
+  int u = (*g->uid)++;
+  ab_printf(&g->body, "{\n");
+  for (int i = 0; i < s->nbranches && !g->why; i++) {
+    int mark = g->ntemp; char a[96];
+    ag_cond(g, s->branches[i].cond, a);
+    ab_printf(&g->body, "if (%s) {\n", a);
+    g->ntemp = mark;
+    ag_block(g, s->branches[i].body, s->branches[i].nbody);
+    ab_printf(&g->body, "goto aot_w_%d;\n}\n", u);
+  }
+  if (s->otherwise) ag_block(g, s->otherwise, s->notherwise);
+  ab_printf(&g->body, "aot_w_%d: ;\n}\n", u);
+}
+static const char *ag_arith_fast(TokType op) { return op == T_PLUS ? "+" : op == T_MINUS ? "-" : op == T_STAR ? "*" : NULL; }
+static void ag_stmt(AotGen *g, Stmt *s) {
+  if (g->why) return;
+  int mark = g->ntemp; char a[32], b[32], c[32];
+  ab_printf(&g->body, "AOT_POLL();   /* line %d */\n", s->line);
+  switch (s->kind) {
+    case S_MAKE: {
+      if (s->is_public) { g->why = "a 'public make' inside the task"; break; }
+      if (s->nparams > 0) { g->why = "a 'make' that unpacks a list into several names"; break; }
+      int slot = g->nlocals++; char d[32]; snprintf(d, sizeof d, "L[%d]", slot);
+      ag_expr(g, s->expr, d);
+      if (s->type_ann) {
+        char w[96]; snprintf(w, sizeof w, "'%s'", s->name);   /* 96: the interpreter's buffer, so a very long name is cut at the same place */
+        ab_printf(&g->body, "aot_check(&%s, ", d); ab_cstr(&g->body, s->type_ann); ab_printf(&g->body, ", %d, ", s->line); ab_cstr(&g->body, w); ab_printf(&g->body, ");\n");
+      }
+      ag_bind(g, s->name, slot);
+      break;
+    }
+    case S_SET: {
+      int slot = ag_lookup(g, s->name);
+      if (slot >= 0 && s->setop && ag_arith_fast(s->setop) && s->expr->kind == E_NUM && isfinite(s->expr->num)) {   /* set x += 3 */
+        AotOp y; ag_op(g, s->expr, &y);
+        ab_printf(&g->body, "if (L[%d].type == V_NUM) { AOT_NUM(L[%d], check_finite(L[%d].num %s %s, %d)); } else { %saot_arith(&L[%d], (TokType)%d, &L[%d], &%s, %d); }\n",
+                  slot, slot, slot, ag_arith_fast(s->setop), y.num, s->line, y.pre, slot, (int)s->setop, slot, y.val, s->line);
+        break;
+      }
+      int t = ag_temp(g);
+      char d[32]; snprintf(d, sizeof d, "T[%d]", t);
+      ag_expr(g, s->expr, d);
+      if (slot >= 0) {
+        if (s->setop) {
+          const char *op = ag_arith_fast(s->setop);
+          if (op) ab_printf(&g->body, "if (L[%d].type == V_NUM && %s.type == V_NUM) { AOT_NUM(%s, check_finite(L[%d].num %s %s.num, %d)); } else ", slot, d, d, slot, op, d, s->line);
+          ab_printf(&g->body, "aot_arith(&%s, (TokType)%d, &L[%d], &%s, %d);\n", d, (int)s->setop, slot, d, s->line);
+        }
+        ab_printf(&g->body, "L[%d] = %s;\n", slot, d);
+      } else {
+        int n, v = ag_vislist(g, &n), u = (*g->uid)++;
+        ab_printf(&g->decl, "static int aot_gc_%d = 0;\n", u);
+        ab_printf(&g->body, "P = aot_gvar(home, "); ab_cstr(&g->body, s->name); ab_printf(&g->body, ", &aot_gc_%d);\n", u);
+        if (s->setop) {                                    /* the arithmetic can run a `text` method that makes file-level variables and so moves them:
+                                                              find the variable again afterwards, as the interpreter's env_assign does */
+          ab_printf(&g->body, "if (P) { aot_arith(&%s, (TokType)%d, P, &%s, %d); P = aot_gvar(home, ", d, (int)s->setop, d, s->line);
+          ab_cstr(&g->body, s->name); ab_printf(&g->body, ", &aot_gc_%d); }\n", u);
+        }
+        ab_printf(&g->body, "if (P) *P = %s; else aot_set_missing(", d); ab_cstr(&g->body, s->name);
+        ab_printf(&g->body, ", &%s, %d, home, %d, aot_vn_%d, aot_vs_%d, L);\n", d, s->line, n, v, v);
+      }
+      break;
+    }
+    case S_SHOW:
+      for (int i = 0; i < s->nvalues; i++) {
+        int m2 = g->ntemp;
+        if (i) ab_printf(&g->body, "fputc(' ', stdout);\n");
+        ag_val(g, s->values[i], a);
+        ab_printf(&g->body, "aot_show(&%s);\n", a);
+        g->ntemp = m2;
+      }
+      ab_printf(&g->body, "fputc('\\n', stdout);\n");
+      break;
+    case S_WHEN: ag_when(g, s); break;
+    case S_REPEAT_TIMES: {
+      int ri = g->nrep++; if (g->nrep > g->maxrep) g->maxrep = g->nrep;
+      ag_val(g, s->count, a);
+      ab_printf(&g->body, "if (%s.type != V_NUM) fail(%d, \"'repeat ... times' needs a number.\");\n", a, s->line);
+      ab_printf(&g->body, "R[%d] = (long long)%s.num; for (R[%d] = 0; R[%d] < R[%d]; R[%d]++) {\n", 2 * ri, a, 2 * ri + 1, 2 * ri + 1, 2 * ri, 2 * ri + 1);
+      g->ntemp = mark; g->loop_depth++;
+      ag_block(g, s->body, s->nbody);
+      g->loop_depth--;
+      ab_printf(&g->body, "}\n");
+      g->nrep--;
+      break;
+    }
+    case S_REPEAT_WHILE:
+      ab_printf(&g->body, "for (;;) {\n");
+      { char cnd[96]; ag_cond(g, s->expr, cnd); ab_printf(&g->body, "if (!(%s)) break;\n", cnd); }
+      g->ntemp = mark; g->loop_depth++;
+      ag_block(g, s->body, s->nbody);
+      g->loop_depth--;
+      ab_printf(&g->body, "}\n");
+      break;
+    case S_FOREACH: {
+      int t = ag_temp(g);                                /* T[t] keeps the collection alive for the whole loop */
+      int ii = g->niter++; if (g->niter > g->maxiter) g->maxiter = g->niter;
+      char d[32]; snprintf(d, sizeof d, "T[%d]", t);
+      ag_expr(g, s->expr, d);
+      int nvis = g->nvis, base = g->env_base, nb = g->nbases;
+      if (++g->depth > 30) g->why = "its blocks are nested more than 30 deep";
+      g->env_base = g->nvis;                             /* each turn has its own scope: the loop names plus the body's own */
+      if (g->nbases < 64) g->bases[g->nbases++] = g->nvis;
+      int s1 = g->nlocals++, s2 = -1;
+      ag_bind(g, s->name, s1);
+      if (s->name2) { s2 = g->nlocals++; ag_bind(g, s->name2, s2); }
+      if (s2 >= 0) ab_printf(&g->body, "aot_iter_init(&I[%d], &%s, %d); while (aot_iter_next(&I[%d], &L[%d], &L[%d])) {\n", ii, d, s->line, ii, s1, s2);
+      else         ab_printf(&g->body, "aot_iter_init(&I[%d], &%s, %d); while (aot_iter_next(&I[%d], &L[%d], NULL)) {\n", ii, d, s->line, ii, s1);
+      g->loop_depth++;
+      for (int i = 0; i < s->nbody && !g->why; i++) ag_stmt(g, s->body[i]);
+      g->loop_depth--;
+      ab_printf(&g->body, "}\n");
+      g->nvis = nvis; g->env_base = base; g->nbases = nb; g->depth--; g->niter--;
+      break;
+    }
+    case S_GIVE:
+      if (s->expr) { ag_val(g, s->expr, a); ab_printf(&g->body, "{ *ret = %s; return; }\n", a); }
+      else ab_printf(&g->body, "{ AOT_NONE(*ret); return; }\n");
+      break;
+    case S_EXPR:
+      ag_val(g, s->expr, a);
+      ab_printf(&g->body, "aot_echo(&%s);\n", a);
+      break;
+    case S_INDEXSET:
+      ag_val(g, s->target, a); ag_val(g, s->index, b); ag_val(g, s->expr, c);
+      ab_printf(&g->body, "aot_indexset(&%s, &%s, &%s, (TokType)%d, %d);\n", a, b, c, (int)s->setop, s->line);
+      break;
+    case S_STOP: ab_printf(&g->body, g->loop_depth ? "break;\n" : "{ AOT_NONE(*ret); return; }\n"); break;
+    case S_SKIP: ab_printf(&g->body, g->loop_depth ? "continue;\n" : "{ AOT_NONE(*ret); return; }\n"); break;
+    case S_TRY:   g->why = "it uses try"; break;
+    case S_MATCH: g->why = "it uses match"; break;
+    case S_FAIL:  g->why = "it uses fail"; break;
+    default:      g->why = "it has a statement the compiler does not emit yet"; break;
+  }
+  g->ntemp = mark;
+}
+static void ag_task(AotGen *g, Stmt *t) {
+  AotWalk w; memset(&w, 0, sizeof w); w.number = 1;
+  aot_walk_stmts(t->body, t->nbody, &w);                 /* number this task's expressions, as aot_bind will */
+  if (w.has_lambda) { g->why = "it makes a task value (that needs the interpreter's scopes)"; return; }
+  if (t->nparams > AOT_MAXP) { g->why = "it takes more than 16 inputs"; return; }
+  for (int k = 0; t->pdefaults && k < t->nparams; k++) if (t->pdefaults[k]) { g->why = "an input has a default value"; return; }
+  g->nbases = 1; g->bases[0] = 0;                     /* the task's own scope: its inputs, then what its body makes */
+  for (int k = 0; k < t->nparams && !g->why; k++) ag_bind(g, t->params[k], g->nlocals++);
+  for (int i = 0; i < t->nbody && !g->why; i++) ag_stmt(g, t->body[i]);
+}
+typedef struct { char *label; Stmt **prog; int n; unsigned long long hash; const char **makes; int nmakes; Stmt **tasks; int ntasks; int *ok; const char **whys;
+                 char *canon; char **usec; int nusec; int is_entry, has_learn, tainted, mark; } AotSrc;
+static void aot_reach(AotSrc *src, int nsrc, int i) {             /* mark every file file i reaches through `use` */
+  if (src[i].mark) return;
+  src[i].mark = 1;
+  for (int u = 0; u < src[i].nusec; u++) for (int k = 0; k < nsrc; k++) if (!strcmp(src[k].canon, src[i].usec[u])) aot_reach(src, nsrc, k);
+}
+static Stmt **aot_try_parse(const char *path, int *n) {
+  sjmp_buf jb; sjmp_buf * volatile saved = err_jmp; sjmp_buf * volatile saved_top = g_top_jmp;
+  Stmt ** volatile prog = NULL; const char * volatile prevf = g_current_file;
+  err_jmp = &jb; g_top_jmp = &jb; g_current_file = path;
+  if (SJSET(jb) == 0) prog = parse_file(path, n);
+  err_jmp = saved; g_top_jmp = saved_top; g_current_file = prevf;
+  return prog;
+}
+static int cmd_compile(int argc, char **argv) {
+  const char *outpath = NULL, *runtime = "sprout.c";
+  char **pend = NULL; int npend = 0, cappend = 0;
+  for (int i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+    else if (!strcmp(argv[i], "--runtime") && i + 1 < argc) runtime = argv[++i];
+    else { if (npend >= cappend) { cappend = cappend ? cappend * 2 : 16; pend = (char **)realloc(pend, (size_t)cappend * sizeof(char *)); } pend[npend++] = dup_str(argv[i]); }
+  }
+  if (!npend || !outpath) { fprintf(stderr, "\n  compile needs a program and where to write the C file:\n      sprout compile app.sprout -o app.c --runtime path/to/sprout.c\n\n"); return 1; }
+  AotSrc *src = NULL; int nsrc = 0, capsrc = 0;
+  char **seen = NULL; int nseen = 0, capseen = 0;
+  const char **wtypes = NULL; int nwtypes = 0, capwtypes = 0;
+  int nentries = npend;
+  for (int p = 0; p < npend; p++) {                      /* every file reachable through `use`, each once */
+    char *cp = canon_path(pend[p]); int dup = 0;
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], cp)) dup = 1;
+    if (dup) { free(cp); continue; }
+    if (nseen >= capseen) { capseen = capseen ? capseen * 2 : 16; seen = (char **)realloc(seen, (size_t)capseen * sizeof(char *)); }
+    seen[nseen++] = cp;
+    int n = 0; Stmt **prog = aot_try_parse(pend[p], &n);
+    if (!prog) { printf("  left out (it does not load): %s\n", pend[p]); continue; }
+    AotWalk w; memset(&w, 0, sizeof w); w.collect = 1;
+    aot_walk_stmts(prog, n, &w);
+    if (nsrc >= capsrc) { capsrc = capsrc ? capsrc * 2 : 16; src = (AotSrc *)realloc(src, (size_t)capsrc * sizeof(AotSrc)); }
+    AotSrc *f = &src[nsrc++]; memset(f, 0, sizeof *f);
+    f->canon = cp; f->is_entry = p < nentries; f->has_learn = w.has_learn;
+    f->label = pend[p]; f->prog = prog; f->n = n; f->hash = aot_hash_prog(prog, n); f->makes = w.makes; f->nmakes = w.nmakes;
+    for (int i = 0; i < n; i++) if (prog[i]->kind == S_TASK) f->ntasks++;
+    f->tasks = (Stmt **)calloc((size_t)f->ntasks + 1, sizeof(Stmt *)); f->ok = (int *)calloc((size_t)f->ntasks + 1, sizeof(int)); f->whys = (const char **)calloc((size_t)f->ntasks + 1, sizeof(char *));
+    f->ntasks = 0;
+    for (int i = 0; i < n; i++) if (prog[i]->kind == S_TASK) f->tasks[f->ntasks++] = prog[i];
+    for (int i = 0; i < w.ntypes; i++) aw_name(&wtypes, &nwtypes, &capwtypes, w.types[i]);
+    for (int i = 0; i < w.nuses; i++) {
+      char *base = module_basename(w.uses[i]); int builtin = !strcmp(base, "system"); free(base);
+      if (builtin) continue;
+      char *mp = resolve_module(w.uses[i]);
+      if (!mp) continue;
+      f->usec = (char **)realloc(f->usec, ((size_t)f->nusec + 1) * sizeof(char *)); f->usec[f->nusec++] = canon_path(mp);
+      if (npend >= cappend) { cappend = cappend ? cappend * 2 : 16; pend = (char **)realloc(pend, (size_t)cappend * sizeof(char *)); }
+      pend[npend++] = mp;
+    }
+  }
+  for (int e = 0; e < nsrc; e++) {                         /* learn mode narrates every step: a program that can switch it on stays interpreted */
+    if (!src[e].is_entry) continue;
+    int learn = 0;
+    for (int k = 0; k < nsrc; k++) src[k].mark = 0;
+    aot_reach(src, nsrc, e);
+    for (int k = 0; k < nsrc; k++) if (src[k].mark && src[k].has_learn) learn = 1;
+    for (int k = 0; k < nsrc; k++) if (src[k].mark && learn) src[k].tainted = 1;
+  }
+  AotBuf code = {0}, head = {0}, table = {0};
+  int uid = 0, ncompiled = 0, ntotal = 0;
+  for (int pass = 0; pass < 2; pass++)                   /* pass 0 finds which tasks compile; pass 1 writes them, calling compiled neighbours directly */
+    for (int fi = 0; fi < nsrc; fi++) {
+      AotSrc *f = &src[fi];
+      for (int ti = 0; ti < f->ntasks; ti++) {
+        if (pass == 1 && !f->ok[ti]) continue;
+        AotGen g; memset(&g, 0, sizeof g);
+        g.uid = &uid; g.fi = fi; g.ti = ti; g.file_makes = f->makes; g.nfile_makes = f->nmakes; g.world_types = wtypes; g.nworld_types = nwtypes;
+        g.ftasks = f->tasks; g.nftasks = f->ntasks; g.fok = pass ? f->ok : NULL;
+        if (f->tainted) g.why = "a program that loads this file uses learn mode, which narrates every step";
+        else ag_task(&g, f->tasks[ti]);
+        f->ok[ti] = g.why == NULL; f->whys[ti] = g.why;
+        if (pass == 1 && !g.why) {
+          Stmt *t = f->tasks[ti];
+          if (g.decl.buf) ab_put(&code, g.decl.buf, g.decl.len);
+          ab_printf(&code, "static void aotf_%d_%d(Value *ret, Value *a, Env *home) {   /* %s (line %d) */\n  Value L[%d]; Value T[%d]; AotCallee C[%d]; AotIter I[%d]; long long R[%d]; int B = 0; Value *P = NULL;\n  aot_sink = L; aot_sink = T; (void)home; (void)a; (void)C; (void)I; (void)R; (void)B; (void)P;\n", fi, ti, t->name, t->line, g.nlocals + 1, g.maxtemp + 1, g.maxcal + 1, g.maxiter + 1, 2 * g.maxrep + 2);
+          for (int k = 0; k < t->nparams; k++) ab_printf(&code, "  L[%d] = a[%d];\n", k, k);
+          if (g.body.buf) ab_put(&code, g.body.buf, g.body.len);
+          ab_printf(&code, "  AOT_NONE(*ret);\n}\n\n");
+        }
+        free(g.body.buf); free(g.decl.buf);
+      }
+    }
+  for (int fi = 0; fi < nsrc; fi++) {
+    AotSrc *f = &src[fi];
+    ab_printf(&table, "static AotTask aot_tasks_%d[] = {\n", fi);
+    for (int ti = 0; ti < f->ntasks; ti++) {
+      Stmt *t = f->tasks[ti]; ntotal++;
+      ab_printf(&head, "static int aot_tix_%d_%d = -1;\n", fi, ti);
+      ab_printf(&table, "  { "); ab_cstr(&table, t->name);
+      if (f->ok[ti]) {
+        ncompiled++;
+        ab_printf(&head, "static Expr **aot_nd_%d_%d;\nstatic void aotf_%d_%d(Value *ret, Value *a, Env *home);\n", fi, ti, fi, ti);
+        ab_printf(&table, ", %d, %d, aotf_%d_%d, &aot_nd_%d_%d, &aot_tix_%d_%d },\n", t->line, t->nparams, fi, ti, fi, ti, fi, ti);
+      } else ab_printf(&table, ", %d, %d, NULL, NULL, &aot_tix_%d_%d },\n", t->line, t->nparams, fi, ti);
+    }
+    ab_printf(&table, "  { NULL, 0, 0, NULL, NULL, NULL }\n};\n");
+  }
+  ab_printf(&table, "static AotFile aot_table[] = {\n");
+  for (int fi = 0; fi < nsrc; fi++) { ab_printf(&table, "  { 0x%llxULL, ", src[fi].hash); ab_cstr(&table, src[fi].label); ab_printf(&table, ", aot_tasks_%d, %d, 0 },\n", fi, src[fi].ntasks); }
+  ab_printf(&table, "  { 0, NULL, NULL, 0, 0 }\n};\nstatic void aot_register(void) { aot_files = aot_table; aot_nfiles = %d; }\n", nsrc);
+  FILE *out = fopen(outpath, "wb");
+  if (!out) { fprintf(stderr, "\n  I couldn't write %s\n\n", outpath); return 1; }
+  fprintf(out, "/* Written by `sprout compile` (Sprout v%s). Build it with a C compiler, then run it like sprout:\n   <program> run <file.sprout>.  Do not edit: compile again instead. */\n#define SPROUT_AOT 1\n#include \"", SPROUT_VERSION);
+  for (const char *r = runtime; *r; r++) fputc(*r == '\\' ? '/' : *r, out);
+  fprintf(out, "\"\n\n");
+  if (head.buf) fwrite(head.buf, 1, head.len, out);
+  fputc('\n', out);
+  if (code.buf) fwrite(code.buf, 1, code.len, out);
+  if (table.buf) fwrite(table.buf, 1, table.len, out);
+  fclose(out);
+  printf("\n  compiled %d of %d tasks in %d file%s -> %s\n", ncompiled, ntotal, nsrc, nsrc == 1 ? "" : "s", outpath);
+  for (int fi = 0; fi < nsrc; fi++) {
+    AotSrc *f = &src[fi]; int ok = 0;
+    for (int ti = 0; ti < f->ntasks; ti++) ok += f->ok[ti];
+    printf("    %s: %d of %d\n", f->label, ok, f->ntasks);
+    for (int ti = 0; ti < f->ntasks; ti++) if (!f->ok[ti]) printf("      interpreted: %s (line %d) - %s\n", f->tasks[ti]->name, f->tasks[ti]->line, f->whys[ti]);
+  }
+  printf("\n");
+  return 0;
+}
+
+/* ------------------------------------------------------------- a window to draw in
+   One window per program, with a canvas: a picture in memory that every drawing builtin draws on.
+   win_show copies the canvas to the window. Because the canvas is ours, a program can open the
+   window hidden, draw, read pixels back (win_pixel) or save the picture (win_save) - which is how
+   the tests and the browser's picture check work without anybody at the screen.
+     win_open(title, width, height [, visible])   win_close()        win_available()
+     win_scale() -> 1 on an ordinary screen, 1.5 on one set to 150 % (sizes are real pixels: multiply yours by it)
+     win_size() -> [width, height]                win_title(text)
+     win_clear(colour)                            win_rect(x, y, width, height, colour)
+     win_text(x, y, text, colour, size [, style]) -> width drawn
+     win_text_width(text, size [, style])         win_line_height(size [, style])
+     win_ascent(size [, style]) -> from the top of a line down to where the letters stand
+     win_show()                                   win_pixel(x, y) -> colour or nothing
+     win_event([wait_ms]) -> {kind: ...} or nothing   win_send(kind [, a, b])   (put an event in the queue yourself)
+     win_save(path) -> yes / no                   clock() -> milliseconds since the program started
+   A colour is a number, red * 65536 + green * 256 + blue. A style is text made of the letters
+   b (bold), i (italic), u (underline), m (fixed-width). Sizes and positions are pixels.
+   Events: {kind: "close"}, {kind: "key", key: "Down"}, {kind: "char", text: "a"},
+   {kind: "click", x, y}, {kind: "scroll", by}, {kind: "resize", width, height}.
+   Windows only so far: the system's window libraries are loaded at the first win_open, not when
+   the interpreter starts (a static import would cost every program a few milliseconds and
+   megabytes, used or not). Elsewhere win_available() is `no` and the others report that. */
+static double clock_ms(void) {                          /* milliseconds since this was first called (main calls it at start) */
+#ifdef _WIN32
+  static LARGE_INTEGER f, t0; LARGE_INTEGER t;
+  if (!f.QuadPart) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); }
+  QueryPerformanceCounter(&t);
+  return (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+#else
+  static struct timespec t0; static int have = 0; struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  if (!have) { t0 = t; have = 1; }
+  return (double)(t.tv_sec - t0.tv_sec) * 1000.0 + (double)(t.tv_nsec - t0.tv_nsec) / 1000000.0;
+#endif
+}
+#define WIN_NOT_HERE "windows are not available on this system yet (they work on Windows). Ask win_available() first."
+#ifdef _WIN32
+typedef struct { int kind, a, b; } WinEvent;            /* kind: 1 close, 2 key (a = key code), 3 click (a, b = x, y), 4 scroll (a = notches), 5 resize (a, b), 6 char (a = code point) */
+#define WIN_QUEUE 128
+#define WIN_FONTS 64
+static struct {
+  HMODULE user, gdi;
+  ATOM    (WINAPI *f_register)(const WNDCLASSW *);
+  HWND    (WINAPI *f_create)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+  LRESULT (WINAPI *f_defproc)(HWND, UINT, WPARAM, LPARAM);
+  BOOL    (WINAPI *f_peek)(LPMSG, HWND, UINT, UINT, UINT);
+  BOOL    (WINAPI *f_translate)(const MSG *);
+  LRESULT (WINAPI *f_dispatch)(const MSG *);
+  DWORD   (WINAPI *f_waitmsg)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+  BOOL    (WINAPI *f_showwin)(HWND, int);
+  BOOL    (WINAPI *f_destroy)(HWND);
+  HDC     (WINAPI *f_getdc)(HWND);
+  int     (WINAPI *f_releasedc)(HWND, HDC);
+  HDC     (WINAPI *f_beginpaint)(HWND, LPPAINTSTRUCT);
+  BOOL    (WINAPI *f_endpaint)(HWND, const PAINTSTRUCT *);
+  BOOL    (WINAPI *f_adjust)(LPRECT, DWORD, BOOL);
+  HCURSOR (WINAPI *f_loadcursor)(HINSTANCE, LPCWSTR);
+  BOOL    (WINAPI *f_settitle)(HWND, LPCWSTR);
+  HDC     (WINAPI *f_memdc)(HDC);
+  HBITMAP (WINAPI *f_dib)(HDC, const BITMAPINFO *, UINT, VOID **, HANDLE, DWORD);
+  HGDIOBJ (WINAPI *f_select)(HDC, HGDIOBJ);
+  BOOL    (WINAPI *f_delobj)(HGDIOBJ);
+  BOOL    (WINAPI *f_deldc)(HDC);
+  BOOL    (WINAPI *f_bitblt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+  HFONT   (WINAPI *f_font)(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCWSTR);
+  COLORREF (WINAPI *f_textcolor)(HDC, COLORREF);
+  int     (WINAPI *f_bkmode)(HDC, int);
+  BOOL    (WINAPI *f_textout)(HDC, int, int, LPCWSTR, int);
+  BOOL    (WINAPI *f_extent)(HDC, LPCWSTR, int, LPSIZE);
+  BOOL    (WINAPI *f_metrics)(HDC, LPTEXTMETRICW);
+  BOOL    (WINAPI *f_flush)(void);
+  int     (WINAPI *f_devcaps)(HDC, int);
+  int loaded, class_ok, dpi;
+  HWND hwnd; HDC mem; HBITMAP bmp; HGDIOBJ oldbmp; HGDIOBJ oldfont; unsigned int *bits; int w, h;
+  int open, visible, shown, wheel;
+  struct { int size, style, height, ascent; HFONT f; } fonts[WIN_FONTS]; int nfonts, curfont;   /* curfont: 1 + the font selected now, 0 when none */
+  WinEvent q[WIN_QUEUE]; int qhead, qn;
+} W;
+static int win_load(void) {                             /* the system's window libraries, on first use; 0 when they are not there */
+  if (W.loaded) return W.loaded > 0;
+  W.loaded = -1;
+  W.user = LoadLibraryExA("user32.dll", NULL, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+  W.gdi  = LoadLibraryExA("gdi32.dll",  NULL, 0x00000800);
+  if (!W.user || !W.gdi) return 0;
+#define WIN_GET(lib, field, name) do { FARPROC p_ = GetProcAddress(lib, name); if (!p_) return 0; memcpy(&W.field, &p_, sizeof p_); } while (0)
+  WIN_GET(W.user, f_register, "RegisterClassW");       WIN_GET(W.user, f_create, "CreateWindowExW");
+  WIN_GET(W.user, f_defproc, "DefWindowProcW");        WIN_GET(W.user, f_peek, "PeekMessageW");
+  WIN_GET(W.user, f_translate, "TranslateMessage");    WIN_GET(W.user, f_dispatch, "DispatchMessageW");
+  WIN_GET(W.user, f_waitmsg, "MsgWaitForMultipleObjects"); WIN_GET(W.user, f_showwin, "ShowWindow");
+  WIN_GET(W.user, f_destroy, "DestroyWindow");         WIN_GET(W.user, f_getdc, "GetDC");
+  WIN_GET(W.user, f_releasedc, "ReleaseDC");           WIN_GET(W.user, f_beginpaint, "BeginPaint");
+  WIN_GET(W.user, f_endpaint, "EndPaint");             WIN_GET(W.user, f_adjust, "AdjustWindowRect");
+  WIN_GET(W.user, f_loadcursor, "LoadCursorW");        WIN_GET(W.user, f_settitle, "SetWindowTextW");
+  WIN_GET(W.gdi, f_memdc, "CreateCompatibleDC");       WIN_GET(W.gdi, f_dib, "CreateDIBSection");
+  WIN_GET(W.gdi, f_select, "SelectObject");            WIN_GET(W.gdi, f_delobj, "DeleteObject");
+  WIN_GET(W.gdi, f_deldc, "DeleteDC");                 WIN_GET(W.gdi, f_bitblt, "BitBlt");
+  WIN_GET(W.gdi, f_font, "CreateFontW");               WIN_GET(W.gdi, f_textcolor, "SetTextColor");
+  WIN_GET(W.gdi, f_bkmode, "SetBkMode");               WIN_GET(W.gdi, f_textout, "TextOutW");
+  WIN_GET(W.gdi, f_extent, "GetTextExtentPoint32W");   WIN_GET(W.gdi, f_metrics, "GetTextMetricsW");
+  WIN_GET(W.gdi, f_flush, "GdiFlush");                 WIN_GET(W.gdi, f_devcaps, "GetDeviceCaps");
+#undef WIN_GET
+  { FARPROC aware = GetProcAddress(W.user, "SetProcessDPIAware");     /* draw in real pixels: without this a scaled screen stretches the window and blurs the text */
+    if (aware) { BOOL (WINAPI *f)(void); memcpy(&f, &aware, sizeof f); f(); } }
+  { HDC screen = W.f_getdc(NULL); W.dpi = screen ? W.f_devcaps(screen, LOGPIXELSX) : 96; if (screen) W.f_releasedc(NULL, screen); if (W.dpi < 48) W.dpi = 96; }
+  W.loaded = 1;
+  return 1;
+}
+static void win_push(int kind, int a, int b) {          /* an event for the program; the oldest is dropped when nobody reads them */
+  if (W.qn == WIN_QUEUE) { W.qhead = (W.qhead + 1) % WIN_QUEUE; W.qn--; }
+  WinEvent *e = &W.q[(W.qhead + W.qn) % WIN_QUEUE]; e->kind = kind; e->a = a; e->b = b; W.qn++;
+}
+static int win_canvas(int w, int h) {                   /* (re)make the picture everything is drawn on: white, with what was drawn before kept where it still fits */
+  if (w < 1) w = 1; if (h < 1) h = 1;
+  if (w > 16384 || h > 16384) return 0;
+  BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+  bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;   /* top row first */
+  bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+  void *bits = NULL;
+  HBITMAP bmp = W.f_dib(W.mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+  if (!bmp || !bits) return 0;
+  unsigned int *nb = (unsigned int *)bits;
+  for (int i = 0; i < w * h; i++) nb[i] = 0x00FFFFFFu;
+  if (W.bmp && W.bits) {                                /* keep what was drawn: a window being dragged larger still shows its page */
+    int cw = w < W.w ? w : W.w, ch = h < W.h ? h : W.h;
+    W.f_flush();
+    for (int y = 0; y < ch; y++) memcpy(nb + (size_t)y * (size_t)w, W.bits + (size_t)y * (size_t)W.w, (size_t)cw * sizeof(unsigned int));
+  }
+  HGDIOBJ prev = W.f_select(W.mem, bmp);
+  if (W.bmp) W.f_delobj(W.bmp); else W.oldbmp = prev;
+  W.bmp = bmp; W.bits = nb; W.w = w; W.h = h;
+  return 1;
+}
+static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CLOSE: win_push(1, 0, 0); return 0;         /* the program decides what closing means */
+    case WM_KEYDOWN: win_push(2, (int)wp, 0); return 0;
+    case WM_CHAR: if (wp >= 32 && wp != 127) win_push(6, (int)wp, 0); return 0;
+    case WM_LBUTTONDOWN: win_push(3, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp)); return 0;
+    case WM_MOUSEWHEEL: {
+      W.wheel += (int)(short)HIWORD(wp);
+      int notches = W.wheel / 120;                      /* a notch is 120; smooth wheels send fractions, which add up */
+      if (notches) { W.wheel -= notches * 120; win_push(4, notches, 0); }
+      return 0;
+    }
+    case WM_SIZE:
+      if (wp != SIZE_MINIMIZED && W.open) {
+        int w = (int)LOWORD(lp), h = (int)HIWORD(lp);
+        if ((w != W.w || h != W.h) && w > 0 && h > 0 && win_canvas(w, h)) win_push(5, w, h);
+      }
+      return 0;
+    case WM_ERASEBKGND: return 1;                       /* the canvas covers everything */
+    case WM_PAINT: {
+      PAINTSTRUCT ps; HDC dc = W.f_beginpaint(hwnd, &ps);
+      if (dc && W.mem) W.f_bitblt(dc, 0, 0, W.w, W.h, W.mem, 0, 0, SRCCOPY);
+      W.f_endpaint(hwnd, &ps);
+      return 0;
+    }
+  }
+  return W.f_defproc(hwnd, msg, wp, lp);
+}
+static void win_pump(void) {                            /* let the window handle what the system sent it */
+  MSG m;
+  while (W.hwnd && W.f_peek(&m, NULL, 0, 0, PM_REMOVE)) { W.f_translate(&m); W.f_dispatch(&m); }
+}
+static void win_shutdown(void) {
+  if (!W.open) return;
+  W.open = 0;
+  for (int i = 0; i < W.nfonts; i++) W.f_delobj(W.fonts[i].f);
+  W.nfonts = 0; W.curfont = 0;
+  if (W.mem) {
+    if (W.oldfont) W.f_select(W.mem, W.oldfont);
+    if (W.oldbmp) W.f_select(W.mem, W.oldbmp);
+    if (W.bmp) W.f_delobj(W.bmp);
+    W.f_deldc(W.mem);
+  }
+  if (W.hwnd) W.f_destroy(W.hwnd);
+  win_pump();
+  W.hwnd = NULL; W.mem = NULL; W.bmp = NULL; W.oldbmp = NULL; W.oldfont = NULL; W.bits = NULL; W.w = W.h = 0;
+  W.visible = W.shown = W.wheel = 0; W.qhead = W.qn = 0;
+}
+static int win_style(const char *s) {                   /* "bi" -> bits: 1 bold, 2 italic, 4 underline, 8 fixed-width; -1: an unknown letter */
+  int st = 0;
+  for (; s && *s; s++) {
+    if (*s == 'b') st |= 1; else if (*s == 'i') st |= 2; else if (*s == 'u') st |= 4; else if (*s == 'm') st |= 8; else return -1;
+  }
+  return st;
+}
+static int win_font(int size, int style) {              /* select the font for this size and style; its index in W.fonts */
+  int at = -1;
+  if (W.curfont && W.fonts[W.curfont - 1].size == size && W.fonts[W.curfont - 1].style == style) return W.curfont - 1;   /* the one in use already */
+  for (int i = 0; i < W.nfonts; i++) if (W.fonts[i].size == size && W.fonts[i].style == style) { at = i; break; }
+  if (at < 0) {
+    if (W.nfonts == WIN_FONTS) { W.f_select(W.mem, W.oldfont); for (int i = 0; i < W.nfonts; i++) W.f_delobj(W.fonts[i].f); W.nfonts = 0; W.curfont = 0; }   /* a program using very many sizes: start over */
+    HFONT f = W.f_font(-size, 0, 0, 0, (style & 1) ? FW_BOLD : FW_NORMAL, (style & 2) ? 1 : 0, (style & 4) ? 1 : 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (style & 8) ? FIXED_PITCH : VARIABLE_PITCH, (style & 8) ? L"Consolas" : L"Segoe UI");
+    if (!f) return -1;
+    at = W.nfonts++;
+    W.fonts[at].size = size; W.fonts[at].style = style; W.fonts[at].f = f;
+    HGDIOBJ prev = W.f_select(W.mem, f); if (!W.oldfont) W.oldfont = prev;
+    TEXTMETRICW tm; memset(&tm, 0, sizeof tm); W.f_metrics(W.mem, &tm);
+    W.fonts[at].height = (int)(tm.tmHeight + tm.tmExternalLeading);
+    W.fonts[at].ascent = (int)tm.tmAscent;
+    W.curfont = at + 1;
+    return at;
+  }
+  HGDIOBJ prev = W.f_select(W.mem, W.fonts[at].f); if (!W.oldfont) W.oldfont = prev;
+  W.curfont = at + 1;
+  return at;
+}
+static WCHAR *win_wide(const char *s, int *n, WCHAR *stackbuf, int stackn) {   /* UTF-8 -> what the system draws; the caller frees it when it is not stackbuf */
+  int len = (int)strlen(s);
+  if (len == 0) { *n = 0; return stackbuf; }
+  int need = MultiByteToWideChar(CP_UTF8, 0, s, len, NULL, 0);
+  WCHAR *w = need <= stackn ? stackbuf : (WCHAR *)malloc((size_t)need * sizeof(WCHAR));
+  if (!w) fail(0, "ran out of memory.");
+  *n = MultiByteToWideChar(CP_UTF8, 0, s, len, w, need);
+  return w;
+}
+static const char *win_key_name(int vk, char *buf) {
+  switch (vk) {
+    case VK_UP: return "Up"; case VK_DOWN: return "Down"; case VK_LEFT: return "Left"; case VK_RIGHT: return "Right";
+    case VK_PRIOR: return "PageUp"; case VK_NEXT: return "PageDown"; case VK_HOME: return "Home"; case VK_END: return "End";
+    case VK_ESCAPE: return "Escape"; case VK_RETURN: return "Enter"; case VK_SPACE: return "Space"; case VK_BACK: return "Backspace";
+    case VK_TAB: return "Tab"; case VK_DELETE: return "Delete"; case VK_F5: return "F5";
+  }
+  if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { buf[0] = (char)vk; buf[1] = 0; return buf; }
+  return NULL;
+}
+static int win_int(Value v) {                           /* a number as whole pixels; not-a-number is 0, huge is clamped */
+  double d = v.num;
+  if (!(d == d)) return 0;
+  if (d > 1000000000.0) d = 1000000000.0; if (d < -1000000000.0) d = -1000000000.0;
+  return (int)(d < 0 ? d - 0.5 : d + 0.5);
+}
+#endif
+GC_NOINLINE static Value win_builtin(int bid, Expr *call, int n, Value *a) {   /* never merged into call_builtin_vals: its text buffers would give every builtin call a larger frame to set up */
+  int line = call->line;
+  if (bid == BI_clock) { if (n != 0) arity_error(line, "clock", "no inputs, like clock()", n); return vnum(clock_ms()); }
+  if (bid == BI_win_available) {
+    if (n != 0) arity_error(line, "win_available", "no inputs, like win_available()", n);
+#ifdef _WIN32
+    return vbool(!g_sandbox && win_load());
+#else
+    return vbool(0);
+#endif
+  }
+#ifndef _WIN32
+  (void)a; fail_kind(line, "window", WIN_NOT_HERE); return vnone();
+#else
+  if (bid == BI_win_open) {
+    if (n < 3 || n > 4) arity_error(line, "win_open", "a title, a width and a height, like win_open(\"Hello\", 800, 600)", n);
+    want_str(line, "win_open", 1, a[0], "win_open(\"Hello\", 800, 600)");
+    want_num(line, "win_open", 2, a[1], "win_open(\"Hello\", 800, 600)"); want_num(line, "win_open", 3, a[2], "win_open(\"Hello\", 800, 600)");
+    int visible = n == 4 ? is_truthy(a[3]) : 1, w = win_int(a[1]), h = win_int(a[2]);
+    if (W.open) fail_kind(line, "window", "a window is already open - close it first with win_close().");
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) fail_kind(line, "window", "a window's width and height must be between 1 and 16384.");
+    if (!win_load()) fail_kind(line, "window", "I couldn't start the system's window support.");
+    HINSTANCE inst = GetModuleHandleA(NULL);
+    if (!W.class_ok) {
+      WNDCLASSW wc; memset(&wc, 0, sizeof wc);
+      wc.lpfnWndProc = win_proc; wc.hInstance = inst; wc.lpszClassName = L"SproutWindow"; wc.hCursor = W.f_loadcursor(NULL, (LPCWSTR)IDC_ARROW);
+      if (!W.f_register(&wc)) fail_kind(line, "window", "I couldn't set up a window.");
+      W.class_ok = 1;
+    }
+    W.mem = W.f_memdc(NULL);
+    if (!W.mem) fail_kind(line, "window", "I couldn't make a canvas to draw on.");
+    W.bmp = NULL; W.oldbmp = NULL; W.oldfont = NULL; W.nfonts = 0; W.qhead = W.qn = 0; W.wheel = 0;
+    if (!win_canvas(w, h)) { W.f_deldc(W.mem); W.mem = NULL; fail_kind(line, "window", "I couldn't make a canvas that large."); }
+    W.f_bkmode(W.mem, TRANSPARENT);
+    RECT r; r.left = 0; r.top = 0; r.right = w; r.bottom = h;
+    W.f_adjust(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    WCHAR tb[256]; int tn = 0; WCHAR *title = win_wide(a[0].str ? a[0].str : "", &tn, tb, 255);
+    WCHAR *tz = (WCHAR *)malloc(((size_t)tn + 1) * sizeof(WCHAR)); if (!tz) fail(0, "ran out of memory.");
+    memcpy(tz, title, (size_t)tn * sizeof(WCHAR)); tz[tn] = 0; if (title != tb) free(title);
+    W.open = 1;                                           /* before CreateWindow: it sends WM_SIZE */
+    W.hwnd = W.f_create(0, L"SproutWindow", tz, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    free(tz);
+    if (!W.hwnd) { win_shutdown(); fail_kind(line, "window", "I couldn't open a window."); }
+    W.visible = visible; W.shown = 0; W.qhead = W.qn = 0;
+    return vnone();
+  }
+  if (bid == BI_win_scale) {
+    if (n != 0) arity_error(line, "win_scale", "no inputs, like win_scale()", n);
+    if (!win_load()) fail_kind(line, "window", "I couldn't start the system's window support.");
+    return vnum((double)W.dpi / 96.0);
+  }
+  if (!W.open) fail_kind(line, "window", "no window is open - open one first with win_open(title, width, height).");
+  if (bid == BI_win_close) { if (n != 0) arity_error(line, "win_close", "no inputs, like win_close()", n); win_shutdown(); return vnone(); }
+  if (bid == BI_win_size) {
+    if (n != 0) arity_error(line, "win_size", "no inputs, like win_size()", n);
+    SList *l = list_new(); list_push(l, vnum(W.w)); list_push(l, vnum(W.h)); return vlist(l);
+  }
+  if (bid == BI_win_title) {
+    want_one_str(line, "win_title", n, a, "win_title(\"My page\")");
+    WCHAR tb[256]; int tn = 0; WCHAR *t = win_wide(a[0].str ? a[0].str : "", &tn, tb, 255);
+    WCHAR *tz = (WCHAR *)malloc(((size_t)tn + 1) * sizeof(WCHAR)); if (!tz) fail(0, "ran out of memory.");
+    memcpy(tz, t, (size_t)tn * sizeof(WCHAR)); tz[tn] = 0; if (t != tb) free(t);
+    W.f_settitle(W.hwnd, tz); free(tz);
+    return vnone();
+  }
+  if (bid == BI_win_clear) {
+    if (n != 1) arity_error(line, "win_clear", "a colour, like win_clear(16777215)", n);
+    want_num(line, "win_clear", 1, a[0], "win_clear(16777215)");
+    unsigned int c = (unsigned int)win_int(a[0]) & 0x00FFFFFFu;
+    for (int i = 0; i < W.w * W.h; i++) W.bits[i] = c;
+    return vnone();
+  }
+  if (bid == BI_win_rect) {
+    if (n != 5) arity_error(line, "win_rect", "x, y, width, height and a colour, like win_rect(10, 10, 100, 50, 255)", n);
+    for (int i = 0; i < 5; i++) want_num(line, "win_rect", i + 1, a[i], "win_rect(10, 10, 100, 50, 255)");
+    long long x0 = win_int(a[0]), y0 = win_int(a[1]), x1 = x0 + win_int(a[2]), y1 = y0 + win_int(a[3]);
+    unsigned int c = (unsigned int)win_int(a[4]) & 0x00FFFFFFu;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > W.w) x1 = W.w; if (y1 > W.h) y1 = W.h;      /* only the part on the canvas */
+    for (long long y = y0; y < y1; y++) { unsigned int *row = W.bits + y * W.w; for (long long x = x0; x < x1; x++) row[x] = c; }
+    return vnone();
+  }
+  if (bid == BI_win_pixel) {
+    if (n != 2) arity_error(line, "win_pixel", "x and y, like win_pixel(10, 10)", n);
+    want_num(line, "win_pixel", 1, a[0], "win_pixel(10, 10)"); want_num(line, "win_pixel", 2, a[1], "win_pixel(10, 10)");
+    int x = win_int(a[0]), y = win_int(a[1]);
+    if (x < 0 || y < 0 || x >= W.w || y >= W.h) return vnone();
+    W.f_flush();
+    return vnum((double)(W.bits[y * W.w + x] & 0x00FFFFFFu));
+  }
+  if (bid == BI_win_text || bid == BI_win_text_width || bid == BI_win_line_height || bid == BI_win_ascent) {
+    const char *fn = bid == BI_win_text ? "win_text" : bid == BI_win_text_width ? "win_text_width" : bid == BI_win_ascent ? "win_ascent" : "win_line_height";
+    int ti, si, yi;                                       /* where the text, the size and the style are among the inputs */
+    if (bid == BI_win_text) { if (n < 5 || n > 6) arity_error(line, fn, "x, y, text, a colour, a size and an optional style, like win_text(10, 10, \"Hi\", 0, 16, \"b\")", n); ti = 2; si = 4; yi = 5; }
+    else if (bid == BI_win_text_width) { if (n < 2 || n > 3) arity_error(line, fn, "text, a size and an optional style, like win_text_width(\"Hi\", 16)", n); ti = 0; si = 1; yi = 2; }
+    else { if (n < 1 || n > 2) arity_error(line, fn, "a size and an optional style, like win_line_height(16)", n); ti = -1; si = 0; yi = 1; }
+    want_num(line, fn, si + 1, a[si], "a size in pixels, like 16");
+    if (bid == BI_win_text) { want_num(line, fn, 1, a[0], "win_text(10, 10, \"Hi\", 0, 16)"); want_num(line, fn, 2, a[1], "win_text(10, 10, \"Hi\", 0, 16)"); want_num(line, fn, 4, a[3], "win_text(10, 10, \"Hi\", 0, 16)"); }
+    if (ti >= 0) want_str(line, fn, ti + 1, a[ti], "some text");
+    int style = 0;
+    if (n > yi) { want_str(line, fn, yi + 1, a[yi], "a style like \"b\", \"i\", \"u\", \"m\" or \"bi\""); style = win_style(a[yi].str); }
+    if (style < 0) fail_kind(line, "window", "a text style is made of the letters b (bold), i (italic), u (underline) and m (fixed-width), like \"bi\".");
+    int size = win_int(a[si]);
+    if (size < 1 || size > 1000) fail_kind(line, "window", "a text size must be between 1 and 1000 pixels.");
+    int fi = win_font(size, style);
+    if (fi < 0) fail_kind(line, "window", "I couldn't get a font of that size.");
+    if (bid == BI_win_line_height) return vnum(W.fonts[fi].height);
+    if (bid == BI_win_ascent) return vnum(W.fonts[fi].ascent);
+    WCHAR sb[512]; int wn = 0; WCHAR *wt = win_wide(a[ti].str ? a[ti].str : "", &wn, sb, 512);
+    SIZE sz; sz.cx = 0; sz.cy = 0;
+    if (wn > 0) W.f_extent(W.mem, wt, wn, &sz);
+    if (bid == BI_win_text && wn > 0) {
+      unsigned int c = (unsigned int)win_int(a[3]) & 0x00FFFFFFu;
+      W.f_textcolor(W.mem, RGB((c >> 16) & 255, (c >> 8) & 255, c & 255));
+      W.f_textout(W.mem, win_int(a[0]), win_int(a[1]), wt, wn);
+    }
+    if (wt != sb) free(wt);
+    return vnum((double)sz.cx);
+  }
+  if (bid == BI_win_show) {
+    if (n != 0) arity_error(line, "win_show", "no inputs, like win_show()", n);
+    W.f_flush();
+    if (W.visible) {
+      if (!W.shown) { W.f_showwin(W.hwnd, SW_SHOW); W.shown = 1; }
+      HDC dc = W.f_getdc(W.hwnd);
+      if (dc) { W.f_bitblt(dc, 0, 0, W.w, W.h, W.mem, 0, 0, SRCCOPY); W.f_releasedc(W.hwnd, dc); }
+    }
+    win_pump();
+    return vnone();
+  }
+  if (bid == BI_win_send) {
+    if (n < 1 || n > 3) arity_error(line, "win_send", "an event kind and up to two values, like win_send(\"click\", 10, 20) or win_send(\"key\", \"Down\")", n);
+    want_str(line, "win_send", 1, a[0], "win_send(\"click\", 10, 20)");
+    const char *k = a[0].str ? a[0].str : "";
+    if (!strcmp(k, "close")) win_push(1, 0, 0);
+    else if (!strcmp(k, "click")  && n == 3 && a[1].type == V_NUM && a[2].type == V_NUM) win_push(3, win_int(a[1]), win_int(a[2]));
+    else if (!strcmp(k, "scroll") && n >= 2 && a[1].type == V_NUM) win_push(4, win_int(a[1]), 0);
+    else if (!strcmp(k, "resize") && n == 3 && a[1].type == V_NUM && a[2].type == V_NUM) {
+      int rw = win_int(a[1]), rh = win_int(a[2]);
+      if (rw < 1 || rh < 1 || rw > 16384 || rh > 16384) fail_kind(line, "window", "a window's width and height must be between 1 and 16384.");
+      if (!win_canvas(rw, rh)) fail_kind(line, "window", "I couldn't make a canvas that large.");
+      win_push(5, W.w, W.h);
+    }
+    else if (!strcmp(k, "key")    && n >= 2 && a[1].type == V_STR) {
+      static const struct { const char *name; int vk; } keys[] = { {"Up", VK_UP}, {"Down", VK_DOWN}, {"Left", VK_LEFT}, {"Right", VK_RIGHT}, {"PageUp", VK_PRIOR}, {"PageDown", VK_NEXT},
+        {"Home", VK_HOME}, {"End", VK_END}, {"Escape", VK_ESCAPE}, {"Enter", VK_RETURN}, {"Space", VK_SPACE}, {"Backspace", VK_BACK}, {"Tab", VK_TAB}, {"Delete", VK_DELETE}, {"F5", VK_F5} };
+      const char *want = a[1].str ? a[1].str : ""; int vk = 0;
+      for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) if (!strcmp(keys[i].name, want)) vk = keys[i].vk;
+      if (!vk && want[0] && !want[1] && ((want[0] >= 'A' && want[0] <= 'Z') || (want[0] >= '0' && want[0] <= '9'))) vk = want[0];
+      if (!vk) fail_kind(line, "window", "I don't know that key. Try \"Up\", \"Down\", \"PageDown\", \"Home\", \"Enter\", \"Escape\", a capital letter or a digit.");
+      win_push(2, vk, 0);
+    }
+    else fail_kind(line, "window", "win_send takes \"close\", (\"click\", x, y), (\"scroll\", notches), (\"resize\", width, height) or (\"key\", name).");
+    return vnone();
+  }
+  if (bid == BI_win_event) {
+    if (n > 1) arity_error(line, "win_event", "an optional wait in milliseconds, like win_event() or win_event(50)", n);
+    if (n == 1) want_num(line, "win_event", 1, a[0], "win_event(50)");
+    int wait = n == 1 ? win_int(a[0]) : 0;
+    for (int round = 0; round < 2; round++) {
+      win_pump();
+      while (W.qn) {
+        WinEvent e = W.q[W.qhead]; W.qhead = (W.qhead + 1) % WIN_QUEUE; W.qn--;
+        SMap *m = map_new(); char kb[2];
+        if (e.kind == 1) map_set(m, "kind", vstr("close"));
+        else if (e.kind == 2) { const char *k = win_key_name(e.a, kb); if (!k) continue; map_set(m, "kind", vstr("key")); map_set(m, "key", vstr(k)); }
+        else if (e.kind == 3) { map_set(m, "kind", vstr("click")); map_set(m, "x", vnum(e.a)); map_set(m, "y", vnum(e.b)); }
+        else if (e.kind == 4) { map_set(m, "kind", vstr("scroll")); map_set(m, "by", vnum(e.a)); }
+        else if (e.kind == 5) { map_set(m, "kind", vstr("resize")); map_set(m, "width", vnum(e.a)); map_set(m, "height", vnum(e.b)); }
+        else {
+          char u[5]; unsigned cp = (unsigned)e.a; int k = 0;      /* one code point as UTF-8 (the system sends characters above 65535 in two halves; those are dropped) */
+          if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+          if (cp < 0x80) u[k++] = (char)cp; else if (cp < 0x800) { u[k++] = (char)(0xC0 | (cp >> 6)); u[k++] = (char)(0x80 | (cp & 63)); }
+          else { u[k++] = (char)(0xE0 | (cp >> 12)); u[k++] = (char)(0x80 | ((cp >> 6) & 63)); u[k++] = (char)(0x80 | (cp & 63)); }
+          u[k] = 0;
+          map_set(m, "kind", vstr("char")); map_set(m, "text", vstr(u));
+        }
+        return vmap(m);
+      }
+      if (round == 0 && wait > 0) W.f_waitmsg(0, NULL, FALSE, (DWORD)(wait > 60000 ? 60000 : wait), QS_ALLINPUT); else break;
+    }
+    return vnone();
+  }
+  if (bid == BI_win_save) {
+    want_one_str(line, "win_save", n, a, "win_save(\"picture.bmp\")");
+    W.f_flush();
+    FILE *f = fopen(a[0].str ? a[0].str : "", "wb");
+    if (!f) return vbool(0);
+    int row = (W.w * 3 + 3) & ~3; unsigned int size = 54u + (unsigned int)row * (unsigned int)W.h;
+    unsigned char hd[54]; memset(hd, 0, sizeof hd);
+    hd[0] = 'B'; hd[1] = 'M'; memcpy(hd + 2, &size, 4); hd[10] = 54; hd[14] = 40; memcpy(hd + 18, &W.w, 4); memcpy(hd + 22, &W.h, 4); hd[26] = 1; hd[28] = 24;
+    unsigned char *line_buf = (unsigned char *)calloc(1, (size_t)row);
+    int ok = line_buf != NULL && fwrite(hd, 1, 54, f) == 54;
+    for (int y = W.h - 1; y >= 0 && ok; y--) {            /* a BMP file keeps its bottom row first */
+      for (int x = 0; x < W.w; x++) { unsigned int p = W.bits[y * W.w + x]; line_buf[x * 3] = (unsigned char)p; line_buf[x * 3 + 1] = (unsigned char)(p >> 8); line_buf[x * 3 + 2] = (unsigned char)(p >> 16); }
+      ok = fwrite(line_buf, 1, (size_t)row, f) == (size_t)row;
+    }
+    free(line_buf);
+    if (fclose(f) != 0) ok = 0;
+    return vbool(ok);
+  }
+  fail_kind(line, "window", "that window action is not known.");
+  return vnone();
+#endif
+}
+
 int main(int argc, char **argv) {
   char gc_bottom_marker; gc_stack_bottom = &gc_bottom_marker;   /* the outermost stack address the GC scans up to */
+  clock_ms();                                  /* clock() counts from here */
+#ifdef SPROUT_AOT
+  aot_register();                              /* a compiled program: its native tasks, bound as each file loads */
+#  ifdef SPROUT_AOT_STATS
+  atexit(aot_stats);
+#  endif
+#endif
   detect_stack_budget();                                        /* size the deep-recursion guard to the real stack */
   gc_stress = getenv("SPROUT_GC_STRESS") != NULL;               /* aggressive collection for testing */
   /* --sandbox anywhere on the command line (or SPROUT_SANDBOX in the environment) hardens
@@ -4728,6 +6476,7 @@ int main(int argc, char **argv) {
       int ncount; Stmt **program = parse_program(&ncount);
       modns_register("main", cur_fileid, cur_file_env);
       for (int i = 0; i < ncount; i++) register_top(program[i], cur_fileid, cur_file_env);
+      aot_bind(program, ncount, cur_fileid);
       exec_block(program, ncount, cur_file_env);
       err_jmp = NULL; g_top_jmp = NULL;
       return test_report();
@@ -4742,6 +6491,7 @@ int main(int argc, char **argv) {
   if (!strcmp(arg, "build")) return cmd_build();
   if (!strcmp(arg, "test")) return cmd_test(argc, argv);
   if (!strcmp(arg, "bundle")) return cmd_bundle(argc, argv);
+  if (!strcmp(arg, "compile")) return cmd_compile(argc, argv);   /* experimental: tasks to C (see "sprout compile") */
   if (!strcmp(arg, "format") || !strcmp(arg, "fmt")) return cmd_format(argc, argv);
   if (!strcmp(arg, "add")) return cmd_add(argc, argv);
   if (!strcmp(arg, "install")) return cmd_install();
@@ -4780,6 +6530,7 @@ int main(int argc, char **argv) {
   int ncount; Stmt **program = parse_program(&ncount);
   { char *base = module_basename(file); modns_register(base, cur_fileid, cur_file_env); free(base); }  /* same as `sprout build` */
   for (int i = 0; i < ncount; i++) register_top(program[i], cur_fileid, cur_file_env);
+  aot_bind(program, ncount, cur_fileid);
   if (check_only) { printf("ok: %s — no syntax or load errors.\n", file); err_jmp = NULL; g_top_jmp = NULL; return 0; }
   exec_block(program, ncount, cur_file_env);
   err_jmp = NULL; g_top_jmp = NULL;

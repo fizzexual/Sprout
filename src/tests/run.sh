@@ -54,6 +54,7 @@ for f in ../examples/*.sprout; do
   fi
 done
 rm -f sprout.data.json   # the todo example writes one; it's gitignored anyway
+rm -f window_test_out.bmp   # tests/window.sprout saves a picture to check win_save
 
 # --sandbox / SPROUT_SANDBOX must block every file/shell/network builtin (for a playground
 # running untrusted code). The probe lives in tests/sandbox/ so the loop above skips it.

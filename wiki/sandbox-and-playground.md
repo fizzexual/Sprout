@@ -59,7 +59,7 @@ The Docker playground does exactly this (`ENV SPROUT_SANDBOX=1` in the image).
 
 ## Exactly what gets turned off
 
-The sandbox blocks **12 outward operations**: ten builtins, one whole module, and one
+The sandbox blocks **14 outward operations**: twelve builtins, one whole module, and one
 statement. Everything in this list is *off*; nothing else changes.
 
 | What | Operation(s) | Reach it removes |
@@ -68,6 +68,7 @@ statement. Everything in this list is *off*; nothing else changes.
 | **On-disk store** | `remember`, `recall`, `forget` | the per-folder key/value store (`sprout.data.json`) |
 | **Network** | `get`, `explore` | fetching URLs / APIs — and the SSRF that comes with it |
 | **Host environment** | `env` | reading the server's environment variables (they can hold secrets) |
+| **The screen** | `win_open`, `win_save` | opening a window on the host's screen, and writing a picture file (`win_available()` answers `no`) |
 | **The shell** | the whole **`system`** module (`system.run`) | running OS commands |
 | **Loading files** | the **`use <module>`** statement | pulling another `.sprout` file off disk into the program |
 
@@ -76,7 +77,7 @@ would otherwise sneak past a builtin-only filter. Loading a file from disk is a 
 read, so the sandbox shuts it too. (Note: `use system` is blocked by the module rule above;
 `use someFile` is blocked by this statement rule.)
 
-Each of the 12 is hard-wired in the interpreter; there's no allow-list to misconfigure.
+Each of the 14 is hard-wired in the interpreter; there's no allow-list to misconfigure.
 
 ## What still works
 
@@ -242,7 +243,7 @@ task probe(op, action):
 
 make blocked = 0
 set blocked += probe("read", task(): read("x"))
-~ ... write, append, exists, remember, recall, forget, get, explore, env,
+~ ... write, append, exists, remember, recall, forget, get, explore, env, win_open, win_save,
 ~     system.run, and the `use somefile` statement ...
 
 when blocked == total:
@@ -258,11 +259,11 @@ SPROUT_SANDBOX=1 sprout run src/tests/sandbox/probe.sprout
 ```
 
 ```
-ok: all 12 dangerous ops blocked
+ok: all 14 dangerous ops blocked
 ```
 
 Run it **without** the sandbox and every line comes back `NOT blocked`, ending in
-`FAIL: only 0 of 12 blocked` — that is how you know the probe can see a regression.
+`FAIL: only 0 of 14 blocked` — that is how you know the probe can see a regression.
 (Only do that in a throwaway folder: without the sandbox the ops really run.)
 
 CI runs this probe on every job, so a regression that re-opens any door fails the build.

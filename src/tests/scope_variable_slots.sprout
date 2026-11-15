@@ -1,0 +1,130 @@
+~ A scope keeps its first four variables inside itself and moves them to a larger array when a
+~ fifth arrives. Nothing may change across that move: the earlier variables keep their values,
+~ later ones are found, closures made before the move still see the variables, and a scope
+~ that is reused for another call starts empty. Guarded script: prints "FAIL ..." on any
+~ wrong result.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ exactly 4, then 5, then 9, then 17 variables in one scope
+task four():
+    make a = 1
+    make b = 2
+    make c = 3
+    make d = 4
+    give [a, b, c, d]
+check("four variables", four(), [1, 2, 3, 4])
+
+task five():
+    make a = 1
+    make b = 2
+    make c = 3
+    make d = 4
+    make e = 5
+    set a = a + 10
+    give [a, b, c, d, e]
+check("five variables (one past the built-in slots)", five(), [11, 2, 3, 4, 5])
+
+task many(p1, p2, p3, p4, p5, p6, p7, p8, p9):
+    make q1 = p1 + p9
+    make q2 = p2 + p8
+    make q3 = p3 + p7
+    make q4 = p4 + p6
+    make q5 = p5
+    make q6 = q1 + q2
+    make q7 = q3 + q4
+    make q8 = q6 + q7 + q5
+    give [p1, p5, p9, q1, q4, q8]
+check("nine inputs and eight more", many(1, 2, 3, 4, 5, 6, 7, 8, 9), [1, 5, 9, 10, 10, 45])
+
+~ a closure made BEFORE the scope grows still sees variables made before and after the move
+task grower():
+    make a = "a"
+    make f = task(): a + tail
+    make tail = "?"
+    make c = 3
+    make d = 4
+    make e = 5
+    make g = 6
+    set tail = "!"
+    set a = "A"
+    give f
+make later = grower()
+check("closure across the move", later(), "A!")
+
+~ a value read just before the scope grows is still the right value afterwards
+task read_then_grow():
+    make x = "kept"
+    make y = x
+    make v1 = 1
+    make v2 = 2
+    make v3 = y + x
+    make v4 = 4
+    give [x, y, v3]
+check("values survive the move", read_then_grow(), ["kept", "kept", "keptkept"])
+
+~ scopes are reused between calls: a reused one must start empty, with no stale variables
+task leaves_five():
+    make s1 = "stale1"
+    make s2 = "stale2"
+    make s3 = "stale3"
+    make s4 = "stale4"
+    make s5 = "stale5"
+    give s5
+
+task sees_nothing():
+    make own = "fresh"
+    give own
+
+make seen = []
+repeat 200 times:
+    leaves_five()
+    add(seen, sees_nothing())
+check("reused scopes start empty", unique(seen), ["fresh"])
+
+~ a reused scope has room for new variables with the SAME names as the stale ones: `make` would
+~ refuse a name that already existed in the scope, so this fails loudly if anything was left over
+task same_names_again():
+    make s1 = "new1"
+    make s2 = "new2"
+    make s3 = "new3"
+    make s4 = "new4"
+    make s5 = "new5"
+    give s1 + s5
+make again = []
+repeat 50 times:
+    leaves_five()
+    add(again, same_names_again())
+check("no variable is left over in a reused scope", unique(again), ["new1new5"])
+
+~ enough calls for the collector to run in an ordinary run too (not only in stress mode), so
+~ dead scopes really are handed out again - then the same checks once more
+make churn = 0
+repeat 20000 times:
+    set churn += length(leaves_five())
+check("20000 calls", churn, 120000)
+set again = []
+set seen = []
+repeat 300 times:
+    leaves_five()
+    add(again, same_names_again())
+    add(seen, sees_nothing())
+check("after the collector has run: nothing left over", unique(again), ["new1new5"])
+check("after the collector has run: reused scopes start empty", unique(seen), ["fresh"])
+check("after the collector has run: growth still works", many(1, 2, 3, 4, 5, 6, 7, 8, 9), [1, 5, 9, 10, 10, 45])
+
+~ many live scopes at once (deep recursion), each with five variables
+task deep(n):
+    make a = n
+    make b = n + 1
+    make c = n + 2
+    make d = n + 3
+    make e = n + 4
+    when n == 0:
+        give a + b + c + d + e
+    give deep(n - 1) + a - a
+check("100 nested scopes of five variables", deep(100), 10)
+
+show "ok: scopes keep their variables across growth and start empty when reused"

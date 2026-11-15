@@ -9,14 +9,108 @@ All notable changes to **Sprout**. The format follows
 
 ### Added
 
+- **A window to draw in (Windows).** Eighteen new builtins: `win_open(title, width, height)`,
+  `win_rect`, `win_text`, `win_text_width`, `win_line_height`, `win_ascent`, `win_clear`, `win_show`,
+  `win_event`, `win_send`, `win_pixel`, `win_save`, `win_size`, `win_title`, `win_scale`, `win_close`,
+  `win_available`, and `clock()` (milliseconds since the program started). A program draws on a
+  canvas in memory and `win_show()` puts it on the screen; events (close, key, char, click,
+  scroll, resize) come one at a time as maps. A window can be opened hidden, its pixels read
+  back and the picture saved, so a program that draws can be tested with nobody at the screen.
+  The system's window libraries are loaded at the first `win_open`, so programs that never
+  open a window start as fast as before. On Linux, macOS and the web `win_available()` is `no`
+  and the others raise an error of kind `window`. `--sandbox` refuses `win_open` and `win_save`.
+  Reference: `docs/window.md`. New test: `src/tests/window.sprout`.
+- **`sprout compile` (experimental): tasks to C.** `sprout compile app.sprout -o app.c --runtime
+  src/sprout.c` writes C for the top-level tasks it understands; built with a C compiler, the
+  result is the interpreter plus native versions of those tasks, run like `sprout`. Tasks it
+  does not understand (those using `try`, `match`, `fail`, default inputs or closures) and all
+  top-level code stay interpreted, so every program keeps working. `fib(30)`: 210 ms interpreted, 23 ms
+  compiled; the text browser on a 1 MB page: 289 ms interpreted, 107 ms compiled (Windows, MSVC). How it works and its
+  limits: `docs/compiler-design.md`. New tests: `src/tests/compiled_tasks.sprout`,
+  `src/tests/compiled_edge_cases.sprout`.
 - `sprout check <file>` parses and loads a program without running it. It reports syntax
   errors and load-time errors (duplicate names, interface checks) and exits 0 when clean, 1
   otherwise. Useful as a fast lint step in CI.
 - VS Code extension 0.3.0: live error squiggles while you type (powered by `sprout check`) and
   autocomplete for keywords, builtins and the names defined in the file.
 
+### Changed
+
+- **A map written as a literal with 1 to 8 keys is stored as a record** (Windows, MSVC `/O2`,
+  before -> after). `{tag: t, attrs: a, kids: k}` shares its key names with every other map made
+  by a literal with the same keys and keeps its values inside the map object: one allocation
+  instead of six, about 150 bytes less for three keys. Nothing changes for the program; a record
+  that gets a new key or loses one becomes an ordinary map at that moment. Memory:
+  `benchmarks/live_heap` 122 MB -> 93 MB (and 169 ms -> 142 ms); the text browser on a 2 MB page
+  52 MB -> 46 MB interpreted and 48 MB -> 42 MB compiled. Time on the browser is unchanged. In
+  compiled code a read with a constant key (`node["tag"]`) remembers where that key sits in a
+  record of that shape. New test: `src/tests/map_records.sprout`.
+- **The collector keeps small objects in pages of its own** (Windows, MSVC `/O2`, before -> after).
+  A list, map, scope, task value, or text up to 495 bytes is now a slot in a 64 KB page of
+  equal-sized slots, instead of its own `malloc` block on one long list with a hash set of every
+  object's address beside it. A collection sweeps the pages in memory order and no longer rebuilds
+  that set. `fib(30)` interpreted: 326 ms -> 229 ms; `benchmarks/comprehension`: 111 ms -> 71 ms;
+  `benchmarks/live_heap`: 243 ms -> 169 ms and 147 MB -> 122 MB; the text browser on a 1 MB page:
+  372 ms -> 289 ms and 36 MB -> 32 MB. Larger objects are stored as before. Memory in pages is
+  reused by the program but not handed back to the system while it runs. How it works:
+  `docs/gc-design.md` ("Pages"). New test: `src/tests/gc_pages.sprout`.
+- Text and maps cost less, with no change to what programs do (Windows, MSVC `/O2`; "browser" is the
+  text browser on a 1 MB page, interpreted):
+  - **`a + b` on two texts builds the result once.** It used to copy each side, join the copies, copy
+    the result and free three buffers. `benchmarks/string_concat`: 324 ms -> 187 ms.
+  - **`split`, `words` and `lines` make each piece directly**, and a single ASCII character handed out
+    by `for each`, `text[i]`, a comprehension or `split(text, "")` is a shared constant, not a new
+    object. Text objects are no longer zero-filled before they are written.
+  - **`join` and `show` free the text they convert** (one copy per joined item and per shown value
+    was never freed).
+  - **A builtin is found by number.** A call remembers which builtin it names after the first time;
+    before, every call compared the name against up to 97 builtin names.
+  - **A map of up to 8 keys has no hash index** and starts with room for 4 entries, not 8: about 144
+    bytes in 3 allocations for a small map instead of about 250 in 4. `benchmarks/live_heap` peaks at
+    147 MB instead of 182 MB; the browser at 36 MB instead of 43 MB, in 490 ms instead of 571 ms.
+  - New tests: `src/tests/text_in_place.sprout`, `src/tests/small_maps.sprout`.
+- Speed and memory, with no change to what programs mean (measured on Linux, gcc 12 `-O2`,
+  CPU time, before → after, all of the items below together):
+  - **The collection threshold follows the live heap** (half of what survived the last
+    collection, never under 4 MB) instead of staying at 4 MB. A program holding a lot of live
+    data no longer re-marks all of it every 4 MB. New benchmark `benchmarks/live_heap.sprout`
+    (200,000 records kept in a list): 7,740 ms → 208 ms.
+  - **A collection walks the list of objects once, not three times.** The set the collector
+    uses to recognise its own objects is kept up to date as objects are made and refilled with
+    the survivors during the sweep, instead of being counted and rebuilt at every collection;
+    each object also remembers the size it was allocated with.
+  - **A value is 16 bytes instead of 56** (its payload fields share storage). Every list
+    item, map value and variable shrinks with it: `comprehension` peaks at 186 MB instead of
+    658 MB and runs in 96 ms instead of 225 ms.
+  - **A scope keeps its first four variables inside itself**, so a task call allocates once,
+    not twice, and dead scopes are reused instead of freed and allocated again.
+  - **Text literals are shared, not copied**, each time they are evaluated (text is never
+    changed in place, so this is invisible).
+  - **A `when` / `otherwise` / `match` / `try` body that makes no variable gets no scope of its
+    own** — the rule loops already used. `fib(30)`: 372 ms → 264 ms.
+  - Name lookups (variables, tasks, builtins) reject a different first letter before calling
+    `strcmp`, and a call looks its task up once instead of twice.
+  - **On Windows the interpreter starts as fast as an empty native program.** `urlmon.dll`
+    (used only by `get`) is loaded on the first download instead of at every start: an empty
+    program takes 10 ms and 5 MB instead of 16 ms and 11 MB (Visual Studio build).
+  - New tests: `src/tests/block_scope_elision.sprout`, `src/tests/shared_literals.sprout`.
+
 ### Fixed
 
+- A `for each` over a map (and a comprehension over a map) whose body removed keys from that same
+  map read key texts that `remove` had already freed, so what it produced depended on leftover
+  memory. The loop now stops where the map currently ends: it never hands out a removed key. Keys
+  added inside the loop are still not visited. New test: `src/tests/map_loop_remove.sprout`.
+- `length(text)`, a negative text position (`text[-1]`) and a text slice read past the end of a text
+  that ends in the middle of a UTF-8 character (for example `char(200)`, or a file cut off mid-way).
+  They now stop at the end of the text. The answers are the ones the old build gave when the bytes
+  behind the text happened to be zero.
+- Garbage collector: a call frame could be freed while it was still running, when the
+  compiler kept the address of the frame's allocation rather than of the frame itself in a
+  register (seen with MSVC `/O2`; the call then failed with "I don't know what 'a' is" or
+  crashed). The stack scan now also recognises a pointer to an object's header, and it
+  starts below the collector's own frame instead of at one of its locals. New test:
+  `src/tests/gc_call_frames.sprout` (run under `SPROUT_GC_STRESS=1` by the asan CI job).
 - Garbage collector: memory that lists, maps and environments grow into now counts toward
   the 4 MB collection threshold. Their item, key, value, index and variable arrays grow with
   `realloc`, outside `gc_alloc`, so that memory was invisible to the trigger: a loop building

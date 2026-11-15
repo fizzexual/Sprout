@@ -1,0 +1,56 @@
+~ A task call makes its frame first and then works out the arguments one by one. Working out an
+~ argument can run Sprout code, so the GC may collect while the frame is still being filled - and
+~ the frame is held only by the interpreter's own C code. The collector must see it there even
+~ when the compiler keeps the address of the allocation instead of the address of the frame
+~ inside it (MSVC /O2 did: the frame was freed and reused, and the call failed with
+~ "I don't know what 'a' is" or crashed). Run under SPROUT_GC_STRESS=1 this is collected at
+~ every statement. Guarded script: prints "FAIL ..." on any wrong result.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ several statements (several chances to collect), then a brand-new string
+task slow():
+    make t = upper("zz") + "q"
+    give t + "1"
+
+task two(a, b):
+    give [a, b]
+
+type Box:
+    make tag = "?"
+    task pair(self, a, b):
+        give [a, b, self.tag]
+
+~ a direct task call whose arguments run Sprout code
+make r = []
+repeat 40 times:
+    set r = two(slow(), slow())
+check("direct call, 2 fresh args", r, ["ZZq1", "ZZq1"])
+
+~ the same through nested calls and through a method
+set r = two(two(slow(), slow()), two(slow(), slow()))
+check("nested calls", r, [["ZZq1", "ZZq1"], ["ZZq1", "ZZq1"]])
+make bx = Box("t")
+repeat 40 times:
+    set r = bx.pair(slow(), slow())
+check("method call, 2 fresh args", r, ["ZZq1", "ZZq1", "t"])
+
+~ a recursive build: every level's frame waits while two deeper calls allocate
+task node(l, rr):
+    give {left: l, right: rr}
+
+task build(d):
+    when d == 0:
+        give {leaf: yes}
+    give node(build(d - 1), build(d - 1))
+
+task count(t):
+    when contains(t, "leaf"):
+        give 1
+    give count(t["left"]) + count(t["right"])
+
+check("tree of depth 9", count(build(9)), 512)
+
+show "ok: call frames survive collection while their arguments are worked out"

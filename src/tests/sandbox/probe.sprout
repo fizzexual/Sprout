@@ -7,12 +7,12 @@
 ~ src/sprout.c raises). Any OTHER failure - a missing file, a missing module, no curl - is
 ~ NOT a block, so it can't hide a regression that re-opens a door.
 ~
-~ The list is every gate in src/sprout.c: the 10 builtins in builtin_blocked(), the whole
+~ The list is every gate in src/sprout.c: the 12 builtins in builtin_blocked(), the whole
 ~ `system` module (call_system), and the `use <file>` statement (S_USE).
 ~ Do NOT run it without the sandbox outside a throwaway folder: the ops would really run.
 
 use system
-make total = 12
+make total = 14
 
 ~ 1 if `e` is the sandbox refusing `op`, else 0 (and say why it is not a block)
 task refused(op, e):
@@ -41,6 +41,8 @@ set blocked += probe("forget", task(): forget("k"))
 set blocked += probe("get", task(): get("http://example.com"))
 set blocked += probe("explore", task(): explore("http://example.com"))
 set blocked += probe("env", task(): env("HOME"))
+set blocked += probe("win_open", task(): win_open("x", 100, 100, no))
+set blocked += probe("win_save", task(): win_save("x.bmp"))
 set blocked += probe("system", task(): system.run("echo hi"))
 
 ~ `use` is a statement, not a call, so it can't go in a lambda

@@ -1,6 +1,6 @@
 # Builtins reference (complete)
 
-Every one of Sprout's **99 built-in functions**, with a signature, what it does,
+Every one of Sprout's **117 built-in functions**, with a signature, what it does,
 whether it changes its input or returns a new value, a tiny example you can run
 right now, its real output, and the error it raises on bad input. This is the
 long one — bookmark it.
@@ -34,8 +34,9 @@ errors follow, see [Errors & error handling](errors.md).
 - [Environment & arguments](#environment--arguments) — `args` `env` `exit`
 - [Persistence](#persistence) — `remember` `recall` `forget`
 - [Output & colour](#output--colour) — `color` (and `show`)
+- [A window to draw in](#a-window-to-draw-in) — `clock` `win_available` `win_scale` `win_open` `win_close` `win_size` `win_title` `win_clear` `win_rect` `win_pixel` `win_text` `win_text_width` `win_line_height` `win_ascent` `win_show` `win_send` `win_event` `win_save`
 - [The error a builtin raises](#the-error-a-builtin-raises)
-- [Quick index of all 99](#quick-index-of-all-99)
+- [Quick index of all 117](#quick-index-of-all-117)
 
 ---
 
@@ -1809,6 +1810,33 @@ See [control flow & statements](control-flow.md) for `show` and friends.
 
 ---
 
+## A window to draw in
+
+Windows only for now. One window per program, with a canvas in memory that every drawing
+builtin draws on; `win_show()` copies it to the screen. A window can be opened hidden, its
+pixels read back and the picture saved, so drawing can be tested without a screen. The full
+description, with the events `win_event` gives, is in
+[docs/window.md](../docs/window.md).
+
+```sprout
+when win_available():
+    win_open("Hello", 300, 120, no)        ~ `no`: hidden
+    win_rect(10, 10, 50, 50, 255)
+    show win_pixel(20, 20)                  ~ the colour that was just drawn
+    show win_text_width("", 16)            ~ empty text is 0 pixels wide
+    win_close()
+```
+
+```text
+255
+0
+```
+
+`clock()` gives the milliseconds since the program started (with fractions), for timing:
+`make t = clock()` ... `show clock() - t`.
+
+---
+
 ## The error a builtin raises
 
 Every builtin checks its inputs and raises a **friendly, catchable** error on bad
@@ -1861,7 +1889,7 @@ The full model — the two tiers, the `caught` map shape, `fail` with a map — 
 
 ---
 
-## Quick index of all 99
+## Quick index of all 117
 
 | Builtin | Group | Mutates? | Returns |
 | --- | --- | --- | --- |
@@ -1956,8 +1984,26 @@ The full model — the two tiers, the `caught` map shape, `fail` with a map — 
 | `forget` | persistence | (store) | yes/no |
 | `run` (`system.run`) | system | (shell) | text / nothing |
 | `color` | output | no | text |
+| `clock` | window | no | number |
+| `win_available` | window | no | yes/no |
+| `win_scale` | window | no | number |
+| `win_open` | window | (window) | nothing |
+| `win_close` | window | (window) | nothing |
+| `win_size` | window | no | list |
+| `win_title` | window | (window) | nothing |
+| `win_clear` | window | (canvas) | nothing |
+| `win_rect` | window | (canvas) | nothing |
+| `win_pixel` | window | no | number / nothing |
+| `win_text` | window | (canvas) | number |
+| `win_text_width` | window | no | number |
+| `win_line_height` | window | no | number |
+| `win_ascent` | window | no | number |
+| `win_show` | window | (window) | nothing |
+| `win_send` | window | (events) | nothing |
+| `win_event` | window | (events) | map / nothing |
+| `win_save` | window | (file) | yes/no |
 
-That's all 99 (counting `run`, reached as `system.run`).
+That's all 117 (counting `run`, reached as `system.run`).
 
 ---
 

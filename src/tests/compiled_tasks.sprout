@@ -1,0 +1,247 @@
+~ Every construct `sprout compile` turns into C, used inside tasks (top-level code is not compiled,
+~ so the work is in tasks and the top level only calls them). Interpreted, this is an ordinary
+~ guarded script: it prints "FAIL ..." on a wrong result. The compiler's own check runs it both
+~ ways (interpreted and compiled) and needs the two outputs to be the same, so the lines printed
+~ with `show` below (error kinds, messages and line numbers) are part of the test.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ ---------- numbers: the in-place path and the shared rule ----------
+task arith(a, b):
+    give [a + b, a - b, a * b, a / b, a % b, a < b, a <= b, a > b, a >= b, a == b, a != b, -a, not a]
+check("arith 7 2", arith(7, 2), [9, 5, 14, 3.5, 1, no, no, yes, yes, no, yes, -7, no])
+check("arith 2 2", arith(2, 2), [4, 0, 4, 1, 0, no, yes, no, yes, yes, no, -2, no])
+check("arith with a literal", arith(0.5, 4), [4.5, -3.5, 2, 0.125, 0.5, yes, yes, no, no, no, yes, -0.5, no])
+
+task literals(n):
+    give [n + 1, 1 + n, n - 0.25, 10 - n, n * 3, 2 * n, n < 5, 5 < n, n <= 4, n >= 4, n == 4, 4 != n, n > 1000000]
+check("literals", literals(4), [5, 5, 3.75, 6, 12, 8, yes, no, yes, yes, yes, no, no])
+
+task mixed():
+    give ["a" + 1, 2 + "b", [1] + [2], "ab" * 2, [0] * 3, "a" < "b", "x" == "x", [1, 2] == [1, 2], nothing == nothing, 1 == "1", "b" >= "a"]
+check("mixed operands", mixed(), ["a1", "2b", [1, 2], "abab", [0, 0, 0], yes, yes, yes, yes, no, yes])
+
+~ ---------- and / or / or else evaluate the right side only when needed ----------
+task note(trail, label, v):
+    add(trail, label)
+    give v
+task logic(a, b):
+    make trail = []
+    make r1 = note(trail, "a", a) and note(trail, "b", b)
+    make r2 = note(trail, "c", a) or note(trail, "d", b)
+    make r3 = note(trail, "e", nothing) or else note(trail, "f", "dflt")
+    make r4 = note(trail, "g", 0) or else note(trail, "h", "dflt")
+    give [r1, r2, r3, r4, trail]
+check("lazy, first no", logic(no, yes), [no, yes, "dflt", 0, ["a", "c", "d", "e", "f", "g"]])
+check("lazy, first yes", logic(yes, no), [no, yes, "dflt", 0, ["a", "b", "c", "e", "f", "g"]])
+
+~ ---------- loops, stop and skip ----------
+task loops():
+    make out = []
+    repeat 3 times:
+        add(out, "r")
+    make n = 3
+    repeat while n > 0:
+        set n -= 1
+        when n == 1:
+            skip
+        add(out, n)
+    for each x in [10, 20, 30, 40]:
+        when x == 20:
+            skip
+        when x == 40:
+            stop
+        add(out, x)
+    for each i, x in ["a", "b"]:
+        add(out, i)
+        add(out, x)
+    for each k, v in {one: 1, two: 2}:
+        add(out, k + "=" + v)
+    for each k in {solo: 1}:
+        add(out, k)
+    for each ch in "hé!":
+        add(out, ch)
+    for each i, ch in "ab":
+        add(out, i + ch)
+    give out
+check("loops", loops(), ["r", "r", "r", 2, 0, 10, 30, 0, "a", 1, "b", "one=1", "two=2", "solo", "h", "é", "!", "0a", "1b"])
+
+task nested_loops(n):
+    make total = 0
+    make pairs = []
+    for each i in range(n):
+        repeat n times:
+            set total += 1
+        for each j in range(n):
+            when j > i:
+                stop
+            when (i + j) % 2 == 1:
+                skip
+            add(pairs, i * 10 + j)
+    give [total, pairs]
+check("nested loops", nested_loops(4), [16, [0, 11, 20, 22, 31, 33]])
+
+task grows_while_looping():
+    make xs = [1, 2, 3]
+    make seen = 0
+    for each x in xs:
+        add(xs, x * 10)
+        set seen += 1
+    give [seen, length(xs)]
+check("for each takes a snapshot of the length", grows_while_looping(), [3, 6])
+
+task stop_in_a_branch(limit):
+    make n = 0
+    repeat 10 times:
+        when n >= limit:
+            when n > 0:
+                stop
+        set n += 1
+    give n
+check("stop from a branch inside a branch", stop_in_a_branch(4), 4)
+
+~ ---------- scopes: file-level names, shadowing, a fresh scope per turn ----------
+make shared = "file"
+make counter = 0
+task scopes(x):
+    make trail = [shared]
+    when x > 0:
+        make shared = "inner"
+        add(trail, shared)
+    add(trail, shared)
+    repeat 2 times:
+        make t = x
+        set t += 1
+        add(trail, t)
+    set counter += 1
+    set counter = counter * 10
+    give trail
+check("scopes", scopes(5), ["file", "inner", "file", 6, 6])
+check("a file-level variable set from a task", counter, 10)
+
+task typed(n: number, label: text) -> text:
+    make doubled: number = n * 2
+    give label + doubled
+check("declared types", typed(4, "x"), "x8")
+
+~ ---------- calls: by name, through a variable, a task as a value, recursion ----------
+task inc(n):
+    give n + 1
+task twice(f, v):
+    give f(f(v))
+task apply_all(xs):
+    make out = []
+    for each x in xs:
+        add(out, twice(inc, x))
+    give out
+check("task values", apply_all([1, 5]), [3, 7])
+check("a lambda passed in", twice(task(v): v * 3, 2), 18)
+check("a builtin on a task", map([1, 2, 3], inc), [2, 3, 4])
+
+task fact(n):
+    when n <= 1:
+        give 1
+    give n * fact(n - 1)
+task even(n):
+    when n == 0:
+        give yes
+    give odd(n - 1)
+task odd(n):
+    when n == 0:
+        give no
+    give even(n - 1)
+check("recursion", [fact(10), even(10), odd(7), even(301)], [3628800, yes, yes, no])
+
+task shadows_a_builtin(length):
+    give length + 1
+check("an input named like a builtin", shadows_a_builtin(4), 5)
+
+task nothing_back(xs):
+    add(xs, 1)
+check("no give means nothing", nothing_back([]), nothing)
+
+~ ---------- lists, maps, text, builtins ----------
+task containers():
+    make xs = [3, 1, 2]
+    make m = {a: 1, "b c": 2}
+    set xs[0] = 30
+    set xs[-1] += 5
+    set m["a"] += 10
+    set m["new"] = xs[1]
+    give [xs, m["a"], m["b c"], m["new"], m["zzzzzzzz"], xs[-1], "héllo"[1], length(xs), sort([3, 1, 2]), keys(m), upper("ab"), join(["x", "y"], "-"), contains(xs, 30)]
+check("containers and builtins", containers(), [[30, 1, 7], 11, 2, 1, nothing, 7, "é", 3, [1, 2, 3], ["a", "b c", "new"], "AB", "x-y", yes])
+
+task build_text(n):
+    make s = ""
+    make i = 0
+    repeat while i < n:
+        set s += f"{i},"
+        set i += 1
+    give s
+check("text built in a loop", build_text(5), "0,1,2,3,4,")
+
+~ ---------- things the compiler hands to the interpreter in place ----------
+type Point:
+    make x
+    make y = 0
+    task moved(self, dx):
+        give Point(self.x + dx, self.y)
+
+task handed_over(xs):
+    make part = xs[1:3]
+    make r = 2 to 4
+    make sq = [x * x for each x in xs when x > 1]
+    make p = Point(3)
+    make q = p.moved(4)
+    set p.y = 9
+    give [part, r, sq, "hello"[1:3], p.x, p.y, q.x, q.y]
+check("slices, ranges, comprehensions, objects", handed_over([1, 2, 3, 4]), [[2, 3], [2, 3, 4], [4, 9, 16], "el", 3, 9, 7, 0])
+
+~ ---------- errors raised inside a compiled task ----------
+task boom(what):
+    make xs = [1, 2]
+    when what == "zero":
+        give 1 / 0
+    orwhen what == "index":
+        give xs[9]
+    orwhen what == "add":
+        give 1 + nothing
+    orwhen what == "minus":
+        give -what
+    orwhen what == "compare":
+        give xs < 3
+    orwhen what == "inputs":
+        give inc(1, 2)
+    orwhen what == "typed input":
+        give typed("four", "x")
+    orwhen what == "typed result":
+        give wrong_result()
+    orwhen what == "loop":
+        for each x in 5:
+            show x
+    orwhen what == "repeat":
+        repeat "three" times:
+            show "never"
+    orwhen what == "set":
+        set xs[5] = 1
+    orwhen what == "deep":
+        give boom("deep") + 1
+    give "fine"
+task wrong_result() -> number:
+    give "text"
+task problem_of(what):
+    try:
+        boom(what)
+    caught e:
+        give [e["kind"], e["message"], e["line"]]
+    give ["no error", "", 0]
+
+for each what in ["zero", "index", "add", "minus", "compare", "inputs", "typed input", "typed result", "loop", "repeat", "set", "none"]:
+    make p = problem_of(what)
+    show what, "->", p[0], "|", p[1], "| line", p[2]
+check("a task that calls itself for ever is stopped", problem_of("deep")[0], "error")
+check("after a caught error the next call works", fact(5), 120)
+
+show "ok: compiled tasks"

@@ -1,0 +1,154 @@
+~ The collector keeps small objects in pages of equal-sized slots and reuses the slots of dead
+~ objects. These tests fill, drop and refill objects of every size around the slot sizes and
+~ around the limit where an object becomes "large", with collections in between, and check every
+~ value afterwards. A guarded script: prints "FAIL ..." on a wrong result. The work is in tasks so
+~ the compiler's check runs it both ways too.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ makes and drops enough for the collector to run a few times: one 8 KB text (a large object), and
+~ a short text, a list and a map (small objects whose slots get reused) per round
+task churn(rounds):
+    make junk = 0
+    repeat rounds times:
+        make t = "junk" * 2000 + junk
+        make small = "s" + junk
+        make l = [junk, t]
+        make m = {a: junk, b: small}
+        set junk += length(l) + length(m)
+    give junk
+
+~ ---------- text of every length from 0 to 619 bytes ----------
+task make_texts(max):
+    make all = []
+    for each n in range(max):
+        add(all, "a" * n)
+    give all
+
+task wrong_texts(all):
+    make bad = 0
+    for each n, s in all:
+        when s != nothing:
+            when length(s) != n or s != "a" * n:
+                set bad += 1
+    give bad
+
+task every_length():
+    make all = make_texts(620)
+    churn(1500)
+    make bad1 = wrong_texts(all)
+    for each n in range(620):
+        when n % 2 == 1:
+            set all[n] = nothing
+    churn(1500)
+    make bad2 = wrong_texts(all)
+    for each n in range(620):
+        when n % 2 == 1:
+            set all[n] = "a" * n
+    churn(1500)
+    give [bad1, bad2, wrong_texts(all), length(all), length(all[619]), length(all[496]), length(all[495])]
+check("text of every length survives collections and the reuse of slots", every_length(), [0, 0, 0, 620, 619, 496, 495])
+
+~ ---------- mixed shapes kept alive across collections ----------
+task build_shapes(n):
+    make keep = []
+    for each i in range(n):
+        add(keep, {id: i, name: "node" + i, kids: [i, [i + 1, "deep" + i], {inner: i * 2}], big: "b" * (i % 700)})
+    give keep
+
+task wrong_shapes(keep):
+    make bad = 0
+    for each i, item in keep:
+        make kids = item["kids"]
+        when item["id"] != i or item["name"] != "node" + i or kids[0] != i or kids[1][1] != "deep" + i or kids[2]["inner"] != i * 2 or length(item["big"]) != i % 700:
+            set bad += 1
+    give bad
+
+task shapes():
+    make keep = build_shapes(1500)
+    churn(1500)
+    make bad1 = wrong_shapes(keep)
+    make half = []
+    for each i, item in keep:
+        when i % 3 == 0:
+            add(half, item)
+    set keep = nothing
+    churn(1500)
+    make bad2 = 0
+    for each k, item in half:
+        when item["id"] != k * 3 or item["kids"][1][1] != "deep" + (k * 3):
+            set bad2 += 1
+    give [bad1, bad2, length(half)]
+check("nested lists, maps and text survive", shapes(), [0, 0, 500])
+
+~ ---------- pages change hands between sizes ----------
+task reuse():
+    make a = []
+    for each i in range(6000):
+        add(a, {k: i})
+    make s1 = 0
+    for each m in a:
+        set s1 += m["k"]
+    set a = []
+    churn(1500)
+    make b = []
+    for each i in range(6000):
+        add(b, [i, i + 1, "t" + i])
+    make ok = 0
+    for each l in b:
+        when l[1] - l[0] == 1 and l[2] == "t" + l[0]:
+            set ok += 1
+    set b = []
+    churn(1500)
+    make c = []
+    for each i in range(3000):
+        add(c, "medium text number " + i + " " + "m" * 100)
+    make ok3 = 0
+    for each i, s in c:
+        when length(s) == length("medium text number " + i + " ") + 100:
+            set ok3 += 1
+    give [s1, ok, ok3]
+check("pages are reused for other sizes", reuse(), [17997000, 6000, 3000])
+
+~ ---------- large objects stay themselves next to small ones ----------
+task large_ones():
+    make big = "L" * 1000000
+    make mid = "M" * 10000
+    make edge = ["e" * 494, "e" * 495, "e" * 496, "e" * 497, "e" * 511, "e" * 512, "e" * 513]
+    churn(1500)
+    make lens = [length(s) for each s in edge]
+    make longlist = range(100000)
+    churn(1500)
+    give [length(big), big[0], big[999999], length(mid), lens, length(longlist), longlist[99999], sum(longlist)]
+check("large objects", large_ones(), [1000000, "L", "L", 10000, [494, 495, 496, 497, 511, 512, 513], 100000, 99999, 4999950000])
+
+~ ---------- task values and the scopes they keep ----------
+task make_adders(n):
+    make fs = []
+    for each i in range(n):
+        make base = i * 10
+        add(fs, task(x): x + base + i)
+    give fs
+task adders():
+    make fs = make_adders(400)
+    churn(1500)
+    make bad = 0
+    for each i, f in fs:
+        when f(1) != 1 + i * 10 + i:
+            set bad += 1
+    give [bad, length(fs)]
+check("task values keep their scopes", adders(), [0, 400])
+
+task deep(n):
+    when n == 0:
+        give churn(3000)
+    make mine = "frame" + n
+    make below = deep(n - 1)
+    when mine != "frame" + n:
+        give -1
+    give below
+check("scopes of running tasks survive a collection far below them", deep(300) > 0, yes)
+
+show "ok: collector pages"

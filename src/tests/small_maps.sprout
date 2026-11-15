@@ -1,0 +1,93 @@
+~ A map with up to 8 keys is searched key by key and has no hash index; the index is built when the
+~ ninth key arrives. Nothing a program can see may change at that boundary or around it.
+~ A guarded script: prints "FAIL ..." on a wrong result. The work is in tasks, so the compiler's
+~ own check (compiled against interpreted) runs it both ways.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+task build(n):
+    make m = {}
+    for each i in range(n):
+        set m["k" + i] = i * 10
+    give m
+
+task probe(n):
+    make m = build(n)
+    make found = 0
+    for each i in range(n):
+        when m["k" + i] == i * 10:
+            set found += 1
+    give [length(m), found, m["zz-missing-zz"], contains(m, "k0"), contains(m, "k" + n), keys(m) == ["k" + i for each i in range(n)], values(m) == [i * 10 for each i in range(n)]]
+
+for each n in [0, 1, 3, 4, 5, 7, 8, 9, 10, 16, 17, 33, 200]:
+    check("a map of " + n + " keys", probe(n), [n, n, nothing, n > 0, no, yes, yes])
+
+task grow_then_shrink():
+    make m = build(12)
+    make trail = []
+    for each i in range(12):
+        when i % 2 == 0:
+            remove(m, "k" + i)
+    add(trail, keys(m))
+    add(trail, m["k1"])
+    add(trail, m["k11"])
+    add(trail, m["k0"])
+    set m["k0"] = "back"
+    set m["new"] = "n"
+    add(trail, m["k0"])
+    add(trail, length(m))
+    add(trail, keys(m))
+    give trail
+check("remove and add again on a map that had an index", grow_then_shrink(), [["k1", "k3", "k5", "k7", "k9", "k11"], 10, 110, nothing, "back", 8, ["k1", "k3", "k5", "k7", "k9", "k11", "k0", "new"]])
+
+task small_remove():
+    make m = {a: 1, b: 2, c: 3}
+    remove(m, "b")
+    set m["d"] = 4
+    set m["a"] += 10
+    make out = []
+    for each k, v in m:
+        add(out, k + "=" + v)
+    give [out, m["b"], m["c"], length(m)]
+check("remove on a small map", small_remove(), [["a=11", "c=3", "d=4"], nothing, 3, 3])
+
+task cross_the_boundary():
+    make m = {}
+    make trail = []
+    for each i in range(20):
+        set m["key" + i] = i
+        when m["key0"] != 0:
+            add(trail, "lost key0 at " + i)
+        when m["key" + i] != i:
+            add(trail, "lost the new key at " + i)
+        when length(m) != i + 1:
+            add(trail, "wrong size at " + i)
+    set m["key8"] = "eight"
+    set m["key9"] = "nine"
+    give [trail, m["key7"], m["key8"], m["key9"], m["key19"]]
+check("every step across 8 -> 9 keys and beyond", cross_the_boundary(), [[], 7, "eight", "nine", 19])
+
+task merged_and_copied():
+    make a = {x: 1, y: 2}
+    make b = {y: 20, z: 30}
+    make c = a + b
+    make d = copy(a)
+    set d["x"] = 100
+    make big = build(9) + build(3)
+    give [c, a["x"], d["x"], length(big), big["k2"], big["k8"]]
+check("merge and copy", merged_and_copied(), [{x: 1, y: 20, z: 30}, 1, 100, 9, 20, 80])
+
+task many_small(n):
+    make all = []
+    for each i in range(n):
+        add(all, {tag: "t" + i, kids: [], text: "x"})
+    make ok = 0
+    for each node in all:
+        when node["text"] == "x" and length(node["kids"]) == 0:
+            set ok += 1
+    give [ok, all[0]["tag"], all[n - 1]["tag"]]
+check("many small maps", many_small(20000), [20000, "t0", "t19999"])
+
+show "ok: small maps"

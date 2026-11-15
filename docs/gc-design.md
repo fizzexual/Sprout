@@ -68,24 +68,66 @@ Two ways to capture the transient roots were evaluated:
 
 ### Mechanism
 
-- **Allocation registry + header.** Every collectible allocation goes through
+- **Allocation registry + header.** (Small objects now live in pages - see "Pages" below; what
+  follows describes the scheme that large objects, and every object under AddressSanitizer, still
+  use.) Every collectible allocation goes through
   `gc_alloc(type, size)`, which prepends a small `{ type_tag; mark; }` header and records
   the object in a registry. `list_new`/`map_new`/`env_new`/the lambda `TaskDef` malloc/
   `dup_str` route through it.
 - **Roots.** Flush callee-saved registers to a `jmp_buf` via `setjmp` (the Boehm
   technique), then scan from a stack base captured at interpreter entry to the current
-  stack pointer; mark any word matching a registered pointer. Then mark the precise
-  global roots above.
+  stack pointer; mark any word matching a registered pointer **or the header just before
+  one** (a compiler may keep only the allocation's base address in a register and re-derive
+  the object pointer from it — MSVC /O2 did, and a call frame was freed while it was still
+  running). The low end of the range is the address of a local in a separate, never-inlined
+  function (`gc_scan_stack`), so the collector's own frame — the registers it saved, the
+  locals it spilled — is always inside the range. Then mark the precise global roots above.
 - **Mark.** Recurse `Env → vars → Value`, `SList → items`, `SMap → vals` (+ key strings),
   `TaskDef → home/file_env`. The mark bit makes it terminate on cycles.
 - **Sweep.** Free every registered object whose mark is clear; clear marks for the rest.
+  This is the only walk over all objects in a collection: the set used to recognise object
+  addresses is kept up to date as objects are made (`gc_alloc` inserts) and refilled with the
+  survivors as the sweep meets them, so nothing is counted or re-registered up front. A dead
+  scope (`Env`) goes to a small pool and is handed out again by the next `env_new`; the pool
+  is compiled out under AddressSanitizer so a scope freed too early still shows up there.
 - **Trigger.** Only at **safe points** (between top-level statements, and between
   statements inside any block — so long loops get collected), and only once
-  bytes-allocated-since-last-GC crosses a threshold (4 MB). Those bytes include the arrays
+  bytes-allocated-since-last-GC crosses a threshold. The threshold is **half the bytes that
+  survived the last collection, and never less than 4 MB**: with a fixed 4 MB a program
+  holding a lot of live data paid for a full mark + sweep of all of it every 4 MB, so the
+  time grew with the square of the data (`benchmarks/live_heap.sprout`: 7.7 s → 0.2 s).
+  Garbage is therefore bounded by half the live heap (or 4 MB). Those bytes include the arrays
   an object owns as they grow (list items, map keys/values/index and key copies, env
   vars), not only the `gc_alloc` headers. Conservative scanning makes these
   safe points sound automatically, because the enclosing frames' live `Value`s are on the
   stack.
+
+## Pages (where small objects live)
+
+An object whose header plus contents is at most 512 bytes - every list, map, scope and task value,
+and text up to 495 bytes - is a **slot in a 64 KB page**. All slots of one page have the same size
+(32, 48, ... 512 bytes: 31 sizes). Pages are cut from 1 MB blocks that come from plain `malloc` and
+are aligned by hand, so a page always starts at a multiple of 64 KB.
+
+- **Making an object** takes a slot from a page of its size: one the last sweep freed, else the next
+  never-used one, else a new page (from the pool of empty pages, else from the current block).
+- **"Is this word an object?"** - asked for every word of the stack scan and for every pointer the
+  mark follows - is answered without a set of all objects: round the word down to 64 KB, look that
+  address up in the small table of pages (`gc_ptab`), check the word is exactly where a slot's
+  contents start, that the slot was ever handed out, and that it holds an object now.
+- **The sweep** walks the pages one after another, in memory order. Dead slots become the page's
+  free list; a page with nothing alive goes to a pool that any size may take from.
+- **Larger objects** keep the earlier scheme: each is its own `malloc` block on the list `gc_all`,
+  with its address in the set `gc_set`.
+- **Under AddressSanitizer** every object keeps the earlier scheme (`GC_PAGES 0`): a freed object
+  must stay a freed `malloc` block, or the checker could not catch an object collected while still
+  in use. In stress mode (`SPROUT_GC_STRESS=1`) the page scheme overwrites a freed slot's contents
+  with `0xDD`, so the same mistake shows up there as wrong output.
+- **Not done:** empty 1 MB blocks are not handed back to the system, and an empty page can only be
+  reused for small objects (not for a large object or for a list's or map's own array).
+
+Measured on the text browser, compiled, 1 MB page: time inside collections 34 ms -> 14 ms (8
+collections), the whole run 153 ms -> 107 ms, peak memory 35 MB -> 29 MB.
 
 ## Why this is safe, and how we'll prove it
 
@@ -96,6 +138,10 @@ Two ways to capture the transient roots were evaluated:
   never marked, so it's swept.
 - **Register-resident pointers** (the classic conservative-GC trap): handled by the
   `setjmp` register flush before scanning.
+- **Derived pointers** (the other classic trap): the scan accepts an object's own address
+  and its header's address. A compiler that kept only some *other* address inside an object
+  would still hide it; no supported compiler has been seen to do that, and
+  `src/tests/gc_call_frames.sprout` under `SPROUT_GC_STRESS=1` is the tripwire.
 
 **Safety net (shipped now, ahead of the implementation):** an **AddressSanitizer CI job**
 (`.github/workflows/ci.yml`) builds with `-fsanitize=address` and runs the whole suite +

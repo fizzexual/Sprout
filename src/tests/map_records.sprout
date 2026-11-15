@@ -1,0 +1,184 @@
+~ A map written as a literal with 1 to 8 keys is stored as a record: its key names are shared with
+~ every map made by the same literal and its values sit inside the map. A program must not be able
+~ to tell. These tests use such maps every way a map can be used, and mix them with ordinary maps.
+~ A guarded script: prints "FAIL ..." on a wrong result. The work is in tasks so the compiler's own
+~ check (compiled against interpreted) runs it both ways.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ ---------- literals of every size ----------
+task sizes():
+    make m1 = {a: 1}
+    make m3 = {tag: "p", attrs: {}, kids: []}
+    make m8 = {k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8}
+    make m9 = {k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9}
+    make spaced = {"two words": 1, "x-y": 2, length: 3}
+    give [length(m1), m1["a"], keys(m3), m3["tag"], length(m8), m8["k8"], sum(values(m8)), length(m9), m9["k9"], m9["k1"], keys(spaced), spaced["two words"], spaced["length"], m1["zzzz"], {}]
+check("literals of 1, 3, 8 and 9 keys", sizes(), [1, 1, ["tag", "attrs", "kids"], "p", 8, 8, 36, 9, 9, 1, ["two words", "x-y", "length"], 1, 3, nothing, {}])
+
+task duplicate_keys():
+    make m = {a: 1, b: 2, a: 3}
+    give [length(m), m["a"], m["b"], keys(m)]
+check("a key written twice in a literal keeps its first place and its last value", duplicate_keys(), [2, 3, 2, ["a", "b"]])
+
+~ ---------- every map from one literal is its own map ----------
+task node(tag, n):
+    give {tag: tag, n: n, kids: []}
+
+task independent():
+    make a = node("a", 1)
+    make b = node("b", 2)
+    set a["n"] = 10
+    set a["n"] += 5
+    add(a["kids"], "child of a")
+    set b["extra"] = "only b"
+    remove(a, "tag")
+    make c = node("c", 3)
+    give [a, b, c, keys(a), keys(b), keys(c), a["tag"], b["extra"], c["extra"], length(c["kids"])]
+check("update, add and remove on one map leave the others alone", independent(), [{n: 15, kids: ["child of a"]}, {tag: "b", n: 2, kids: [], extra: "only b"}, {tag: "c", n: 3, kids: []}, ["n", "kids"], ["tag", "n", "kids", "extra"], ["tag", "n", "kids"], nothing, "only b", nothing, 0])
+
+task grow_and_shrink():
+    make m = {a: 1, b: 2}
+    make trail = []
+    for each i in range(12):
+        set m["x" + i] = i
+    add(trail, length(m))
+    add(trail, m["a"] + m["b"] + m["x11"])
+    for each i in range(12):
+        remove(m, "x" + i)
+    add(trail, keys(m))
+    remove(m, "a")
+    remove(m, "b")
+    add(trail, length(m))
+    set m["a"] = "back"
+    add(trail, m)
+    give trail
+check("a literal map grown to 14 keys and emptied again", grow_and_shrink(), [14, 14, ["a", "b"], 0, {a: "back"}])
+
+~ ---------- everything a map can be used for ----------
+task uses():
+    make m = {name: "Ada", age: 36, langs: ["math", "code"]}
+    make out = []
+    for each k, v in m:
+        add(out, k)
+    for each k in m:
+        add(out, length(k))
+    add(out, contains(m, "age"))
+    add(out, contains(m, "nope"))
+    add(out, "age" in m)
+    add(out, m == {name: "Ada", age: 36, langs: ["math", "code"]})
+    add(out, m == {age: 36, langs: ["math", "code"], name: "Ada"})
+    add(out, m == {name: "Ada", age: 37, langs: ["math", "code"]})
+    make d = {}
+    set d["name"] = "Ada"
+    set d["age"] = 36
+    set d["langs"] = ["math", "code"]
+    add(out, m == d)
+    add(out, d == m)
+    make c = copy(m)
+    set c["age"] = 1
+    add(out, m["age"])
+    add(out, (m + {age: 40, city: "London"})["age"])
+    add(out, length(m + {city: "London"}))
+    add(out, "" + {a: 1, b: "x"})
+    add(out, kind_of(m))
+    add(out, sort_by([{n: 3}, {n: 1}, {n: 2}], task(x): x["n"])[0]["n"])
+    add(out, length(unique([{n: 1}, {n: 1}, {n: 2}])))
+    give out
+check("loops, tests, equality, copy, merge, text, sorting", uses(), ["name", "age", "langs", 4, 3, 5, yes, no, yes, yes, yes, no, yes, yes, 36, 40, 4, "{a: 1, b: x}", "map", 1, 2])
+
+~ ---------- a read with a constant key meets maps of many shapes ----------
+task tag_of(m):
+    give m["tag"]
+task n_of(m):
+    give m["n"] or else "none"
+
+task many_shapes():
+    make built = {}
+    set built["n"] = "built n"
+    set built["tag"] = "built tag"
+    make grown = {tag: "grown", n: 5}
+    set grown["more"] = 1
+    make shrunk = {x: 0, tag: "shrunk", n: 6}
+    remove(shrunk, "x")
+    make all = [{tag: "first", n: 1}, {n: 2, tag: "second"}, {tag: "third"}, {a: 0, b: 0, tag: "fourth", n: 4}, built, grown, shrunk, {tag: "first again", n: 7}, {n: 8, tag: "second again"}, {zzzzzz: 1}]
+    make tags = []
+    make ns = []
+    repeat 3 times:
+        for each m in all:
+            add(tags, tag_of(m))
+            add(ns, n_of(m))
+    give [tags[0:10], ns[0:10], tags[10:20] == tags[0:10], tags[20:30] == tags[0:10], ns[20:30] == ns[0:10]]
+check("the same read on maps of different shapes", many_shapes(), [["first", "second", "third", "fourth", "built tag", "grown", "shrunk", "first again", "second again", nothing], [1, 2, "none", 4, "built n", 5, 6, 7, 8, "none"], yes, yes, yes])
+
+task read_from(x):
+    give x["tag"]
+task not_maps():
+    make out = []
+    for each x in [{tag: "map"}, [1, 2], "text", nothing, 5, {tag: "map again"}]:
+        try:
+            add(out, read_from(x))
+        caught e:
+            add(out, e["kind"])
+    give out
+check("the same read on things that are not maps", not_maps(), ["map", "type", "type", "type", "type", "map again"])
+
+type Point:
+    make x
+    make y = 0
+task objects():
+    make p = Point(3, 4)
+    make m = {x: 3, y: 4}
+    set p.x = 30
+    give [p.x, p.y, p["x"], m["x"], m == {x: 3, y: 4}, kind_of(p), kind_of(m)]
+check("objects are not affected", objects(), [30, 4, 30, 3, yes, "Point", "map"])
+
+~ ---------- an element that fails leaves nothing behind ----------
+task boom(v):
+    when v == 2:
+        give 1 / 0
+    give v
+task failing_literal():
+    make out = []
+    for each v in [1, 2, 3]:
+        try:
+            add(out, {a: boom(v), b: v * 10})
+        caught e:
+            add(out, e["kind"])
+    give out
+check("an error inside a literal", failing_literal(), [{a: 1, b: 10}, "math", {a: 3, b: 30}])
+
+~ ---------- many records alive across collections ----------
+task churn(rounds):
+    make junk = 0
+    repeat rounds times:
+        make t = "junk" * 2000 + junk
+        make m = {a: junk, b: t}
+        set junk += length(m)
+    give junk
+
+task tree(depth, id):
+    when depth == 0:
+        give {tag: "#text", text: "leaf " + id}
+    give {tag: "div", attrs: {id: "n" + id}, kids: [tree(depth - 1, id * 2), tree(depth - 1, id * 2 + 1)]}
+
+task leaves(n):
+    when n["tag"] == "#text":
+        give 1
+    make total = 0
+    for each k in n["kids"]:
+        set total += leaves(k)
+    give total
+
+task alive():
+    make root = tree(11, 1)
+    churn(1500)
+    make before = leaves(root)
+    set root["kids"][0] = {tag: "#text", text: "replaced"}
+    churn(1500)
+    give [before, leaves(root), root["kids"][0]["text"], root["kids"][1]["attrs"]["id"], root["kids"][1]["kids"][0]["kids"][1]["attrs"]["id"]]
+check("a tree of 4,095 records survives collections", alive(), [2048, 1025, "replaced", "n3", "n13"])
+
+show "ok: map records"

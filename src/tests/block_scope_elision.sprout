@@ -1,0 +1,93 @@
+~ A `when` / `otherwise` / `match` / `try` body that makes no variable of its own runs straight
+~ in the surrounding scope (no environment is allocated for it). That must be invisible:
+~ `make` inside a body still stays inside it, `set` still reaches outward, and a lambda made
+~ inside a body still captures the right variables. Guarded script: prints "FAIL ..." on any
+~ wrong result.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ set inside a body with no make reaches the outer variable
+make total = 0
+when total == 0:
+    set total += 5
+otherwise:
+    set total += 100
+check("set in a make-free when", total, 5)
+
+~ make inside a body does not leak out, and does not clash with the outer name
+make x = 1
+when x == 1:
+    make x = 2
+    set x += 10
+    check("inner x", x, 12)
+check("outer x untouched", x, 1)
+
+~ a body WITH a make, entered twice, gets a fresh variable each time
+make seen = []
+repeat 2 times:
+    when yes:
+        make fresh = length(seen)
+        add(seen, fresh)
+check("fresh variable per entry", seen, [0, 1])
+
+~ a lambda made inside a make-free body captures the surrounding variables
+task make_adder(by):
+    make f = nothing
+    when by > 0:
+        set f = task(n): n + by
+    otherwise:
+        set f = task(n): n - by
+    give f
+make add3 = make_adder(3)
+check("lambda from a make-free when", add3(10), 13)
+make sub2 = make_adder(0 - 2)
+check("lambda from a make-free otherwise", sub2(10), 12)
+
+~ ...and sees a later change to a variable it captured
+make counter = 0
+make bump = nothing
+when yes:
+    set bump = task(): counter + 1
+set counter = 41
+check("lambda sees a later change to the outer variable", bump(), 42)
+
+~ match and try bodies
+make word = ""
+match 2:
+    is 1:
+        set word = "one"
+    is 2:
+        set word = "two"
+    otherwise:
+        set word = "many"
+check("match arm with no make", word, "two")
+
+make caught_it = no
+try:
+    set word = "tried"
+    fail "boom"
+caught problem:
+    set caught_it = problem["message"] == "boom"
+check("try body with no make", word, "tried")
+check("caught body", caught_it, yes)
+
+~ give / stop / skip from inside a make-free body
+task first_even(xs):
+    for each n in xs:
+        when n % 2 == 0:
+            give n
+    give nothing
+check("give from a make-free when", first_even([3, 5, 8, 9]), 8)
+
+make picked = []
+for each n in [1, 2, 3, 4, 5]:
+    when n == 2:
+        skip
+    when n == 4:
+        stop
+    add(picked, n)
+check("skip and stop from a make-free when", picked, [1, 3])
+
+show "ok: bodies with no variables of their own behave as before"

@@ -1,0 +1,223 @@
+~ The window builtins: a canvas to draw on, pixels read back, events put in the queue by hand.
+~ The window is opened hidden (the fourth input of win_open is `no`), so nothing appears on the
+~ screen and nobody has to be there. Where windows are not available (win_available() is `no`)
+~ the builtins must say so with an error of kind "window", and that is all that is checked.
+~ A guarded script: prints "FAIL ..." on a wrong result. The work is in tasks, so the compiler's
+~ own check (compiled against interpreted) runs it both ways.
+
+task check(label, got, want):
+    when got != want:
+        show "FAIL", label, "- got", got, "wanted", want
+
+~ the kind of the error `action` raises, or "no error"
+task error_kind(action):
+    try:
+        action()
+    caught e:
+        give e["kind"]
+    give "no error"
+
+make WHITE = 16777215
+make RED = 16711680
+make GREEN = 65280
+make BLUE = 255
+
+~ ---------- the clock: milliseconds since the program started, never going back ----------
+task clock_checks():
+    make a = clock()
+    make total = 0
+    for each i in range(20000):
+        set total += i
+    make b = clock()
+    check("clock is a number", kind_of(a), "number")
+    check("clock starts near zero", a >= 0 and a < 600000, yes)
+    check("clock does not go back", b >= a, yes)
+    check("clock takes no inputs", error_kind(task(): clock(1)) != "no error", yes)
+
+~ ---------- where there are no windows ----------
+task not_here_checks():
+    check("win_open is refused", error_kind(task(): win_open("t", 100, 100, no)) != "no error", yes)
+    check("win_size says windows are missing", error_kind(task(): win_size()), "window")
+    check("win_event says windows are missing", error_kind(task(): win_event()), "window")
+
+~ ---------- nothing works before a window is open ----------
+task closed_checks():
+    check("win_size before open", error_kind(task(): win_size()), "window")
+    check("win_rect before open", error_kind(task(): win_rect(0, 0, 1, 1, 0)), "window")
+    check("win_event before open", error_kind(task(): win_event()), "window")
+    check("win_close before open", error_kind(task(): win_close()), "window")
+    check("win_save before open", error_kind(task(): win_save("never_written.bmp")), "window")
+    check("a scale is at least 1", win_scale() >= 1, yes)
+
+~ ---------- opening, and what is refused ----------
+task open_checks():
+    check("a width of 0 is refused", error_kind(task(): win_open("t", 0, 100, no)), "window")
+    check("a huge height is refused", error_kind(task(): win_open("t", 100, 99999, no)), "window")
+    check("a title must be text", error_kind(task(): win_open(5, 100, 100, no)) != "no error", yes)
+    check("too few inputs", error_kind(task(): win_open("t", 100)) != "no error", yes)
+    win_open("Sprout window test", 200, 120, no)
+    check("the size asked for", win_size(), [200, 120])
+    check("a second window is refused", error_kind(task(): win_open("again", 50, 50, no)), "window")
+    check("still the first window", win_size(), [200, 120])
+
+~ ---------- rectangles and pixels ----------
+task rect_checks():
+    check("a new canvas is white", [win_pixel(0, 0), win_pixel(199, 119), win_pixel(100, 60)], [WHITE, WHITE, WHITE])
+    win_clear(1056816)
+    check("clear paints everything", [win_pixel(0, 0), win_pixel(199, 119)], [1056816, 1056816])
+    win_clear(WHITE)
+    win_rect(10, 20, 30, 40, BLUE)
+    check("inside the rectangle", [win_pixel(10, 20), win_pixel(39, 59), win_pixel(25, 40)], [BLUE, BLUE, BLUE])
+    check("just outside it", [win_pixel(9, 20), win_pixel(10, 19), win_pixel(40, 59), win_pixel(39, 60)], [WHITE, WHITE, WHITE, WHITE])
+    win_rect(-50, -50, 60, 60, GREEN)
+    check("a rectangle hanging off the top left is cut", [win_pixel(0, 0), win_pixel(9, 9), win_pixel(10, 9), win_pixel(9, 10)], [GREEN, GREEN, WHITE, WHITE])
+    win_rect(190, 110, 5000, 5000, RED)
+    check("a rectangle hanging off the bottom right is cut", [win_pixel(199, 119), win_pixel(190, 110), win_pixel(189, 110)], [RED, RED, WHITE])
+    win_rect(100, 100, 0, 10, RED)
+    win_rect(100, 100, -5, -5, RED)
+    win_rect(5000, 5000, 10, 10, RED)
+    win_rect(-9000000000, -9000000000, 10, 10, RED)
+    check("empty, negative and far-away rectangles draw nothing", [win_pixel(100, 100), win_pixel(97, 97)], [WHITE, WHITE])
+    win_rect(60.4, 70.6, 2, 2, BLUE)
+    check("positions are rounded to whole pixels", [win_pixel(60, 71), win_pixel(61, 72), win_pixel(60, 70)], [BLUE, BLUE, WHITE])
+    check("a pixel off the canvas is nothing", [win_pixel(-1, 0), win_pixel(0, -1), win_pixel(200, 0), win_pixel(0, 120)], [nothing, nothing, nothing, nothing])
+    check("a colour above white keeps its low 24 bits", colour_after_clear(16777216 + 5), 5)
+    check("win_rect wants five numbers", error_kind(task(): win_rect(1, 2, 3, 4)) != "no error", yes)
+    check("win_rect refuses text", error_kind(task(): win_rect(1, 2, 3, 4, "red")) != "no error", yes)
+
+task colour_after_clear(c):
+    win_clear(c)
+    make got = win_pixel(3, 3)
+    win_clear(WHITE)
+    give got
+
+~ how many pixels in the box are not white
+task ink(x0, y0, w, h):
+    make n = 0
+    for each y in range(y0, y0 + h):
+        for each x in range(x0, x0 + w):
+            when win_pixel(x, y) != WHITE:
+                set n += 1
+    give n
+
+~ ---------- text ----------
+task text_checks():
+    win_clear(WHITE)
+    make one = win_text_width("a", 16)
+    make hello = win_text_width("Hello", 16)
+    check("text has a width", one > 0 and hello > one, yes)
+    check("empty text has no width", win_text_width("", 16), 0)
+    check("larger text is wider", win_text_width("Hello", 32) > hello, yes)
+    check("bold is not narrower", win_text_width("Hello", 16, "b") >= hello, yes)
+    check("fixed-width letters are all as wide", win_text_width("iiii", 16, "m"), win_text_width("MMMM", 16, "m"))
+    check("ordinary letters are not", win_text_width("iiii", 16) < win_text_width("MMMM", 16), yes)
+    make line = win_line_height(16)
+    check("a line is at least as tall as its letters", line >= 16 and line < 40, yes)
+    check("a larger line is taller", win_line_height(32) > line, yes)
+    make cyr = win_text_width("Здравей", 16)
+    check("letters outside ASCII are measured as letters", cyr > 0 and cyr < win_text_width("ЗдравейЗдравейЗдравей", 16), yes)
+    make long = join(["a" for each i in range(700)], "")
+    check("long text is measured whole", win_text_width(long, 16), 700 * one)
+
+    make drawn = win_text(10, 30, "MMMM", 0, 20)
+    check("win_text answers the width it drew", drawn, win_text_width("MMMM", 20))
+    check("the text left ink where it was drawn", ink(10, 30, drawn, win_line_height(20)) > 20, yes)
+    check("and none above or left of it", ink(0, 0, 200, 28) + ink(0, 28, 8, 60), 0)
+    check("empty text draws nothing and is 0 wide", win_text(10, 80, "", 0, 20), 0)
+    win_text(-500, -500, "far away", 0, 20)
+    win_text(150, 100, "runs off the edge of the canvas", 0, 20, "bi")
+    check("text off the canvas is cut, not an error", ink(150, 100, 50, 20) > 0, yes)
+
+    check("an unknown style letter", error_kind(task(): win_text_width("a", 16, "x")), "window")
+    check("a size of 0", error_kind(task(): win_text_width("a", 0)), "window")
+    check("a size too large", error_kind(task(): win_line_height(5000)), "window")
+    check("text must be text", error_kind(task(): win_text_width(5, 16)) != "no error", yes)
+    check("win_text wants a number for x", error_kind(task(): win_text("a", 1, "a", 0, 16)) != "no error", yes)
+    check("win_text wants a colour", error_kind(task(): win_text(1, 1, "a", "black", 16)) != "no error", yes)
+
+    ~ more sizes than the window remembers at once: the earlier ones must still measure the same
+    for each size in range(8, 60):
+        win_text_width("x", size)
+        win_text_width("x", size, "b")
+    check("a width is the same after many other sizes", win_text_width("Hello", 16), hello)
+    check("a line height too", win_line_height(16), line)
+
+~ ---------- events ----------
+task event_checks():
+    check("no events to begin with", win_event(), nothing)
+    win_send("click", 5, 7)
+    win_send("key", "Down")
+    win_send("scroll", -3)
+    win_send("key", "A")
+    win_send("close")
+    check("a click", win_event(), {kind: "click", x: 5, y: 7})
+    check("a key", win_event(), {kind: "key", key: "Down"})
+    check("a scroll", win_event(), {kind: "scroll", by: -3})
+    check("a letter key", win_event(), {kind: "key", key: "A"})
+    check("a close", win_event(), {kind: "close"})
+    check("then nothing", win_event(), nothing)
+    check("waiting a moment for nothing", win_event(5), nothing)
+
+    win_rect(0, 0, 10, 10, RED)
+    win_send("resize", 320, 150)
+    check("the canvas has the new size", win_size(), [320, 150])
+    check("a resize", win_event(), {kind: "resize", width: 320, height: 150})
+    check("a resized canvas keeps what was drawn, and is white where it grew", [win_pixel(0, 0), win_pixel(9, 9), win_pixel(10, 10), win_pixel(319, 149), win_pixel(320, 0)], [RED, RED, WHITE, WHITE, nothing])
+    win_rect(300, 140, 20, 10, GREEN)
+    win_send("resize", 250, 100)
+    win_send("resize", 320, 150)
+    check("shrinking cuts the drawing off for good", [win_pixel(0, 0), win_pixel(310, 145), win_pixel(249, 99)], [RED, WHITE, WHITE])
+    check("two resizes, two events", [win_event(), win_event(), win_event()], [{kind: "resize", width: 250, height: 100}, {kind: "resize", width: 320, height: 150}, nothing])
+    win_clear(WHITE)
+
+    for each i in range(200):
+        win_send("click", i, 0)
+    make first = win_event()
+    make n = 1
+    make last = first
+    for each i in range(300):
+        make e = win_event()
+        when e == nothing:
+            stop
+        set n += 1
+        set last = e
+    check("unread events: only the newest 128 are kept", [first["x"], last["x"], n], [72, 199, 128])
+
+    check("an unknown event kind", error_kind(task(): win_send("wobble")), "window")
+    check("a click needs a place", error_kind(task(): win_send("click", 5)), "window")
+    check("a resize too large is refused", error_kind(task(): win_send("resize", 99999, 10)), "window")
+    check("a resize to nothing is refused", error_kind(task(): win_send("resize", 0, 10)), "window")
+    check("a resize to less than nothing is refused", error_kind(task(): win_send("resize", -5, -5)), "window")
+    check("refused resizes left the canvas alone", win_size(), [320, 150])
+    check("an unknown key", error_kind(task(): win_send("key", "Banana")), "window")
+    check("a kind must be text", error_kind(task(): win_send(5)) != "no error", yes)
+    check("bad sends left nothing behind", win_event(), nothing)
+
+~ ---------- showing, title, saving, closing ----------
+task end_checks():
+    win_title("Заглавие - a new title")
+    win_show()
+    win_show()
+    check("saving a picture", win_save("window_test_out.bmp"), yes)
+    check("the picture file is there", exists("window_test_out.bmp"), yes)
+    check("a folder that is not there", win_save("no_such_folder_here/out.bmp"), no)
+    win_close()
+    check("win_size after close", error_kind(task(): win_size()), "window")
+    check("win_close twice", error_kind(task(): win_close()), "window")
+    win_open("second", 240, 100, no)
+    check("a window can be opened again", win_size(), [240, 100])
+    check("and starts white with no events", [win_pixel(1, 1), win_event()], [WHITE, nothing])
+    win_close()
+
+clock_checks()
+when win_available():
+    closed_checks()
+    open_checks()
+    rect_checks()
+    text_checks()
+    event_checks()
+    end_checks()
+    show "window: checked"
+otherwise:
+    not_here_checks()
+    show "window: not available here, only the refusals were checked"
