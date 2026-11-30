@@ -17,7 +17,18 @@ async function main() {
     await teacher.getByLabel('Your code').fill('task square(n):\n    give n * n');
 
     const student = await browser.newPage({ viewport: { width: 390, height: 800 } });
-    await student.goto(teacher.url());
+    let resume;
+    const scriptReady = new Promise(resolve => { resume = resolve; });
+    await student.route('**/lessons/page.js', async route => {
+      await scriptReady;
+      await route.continue();
+    });
+    await student.goto(teacher.url(), { waitUntil: 'commit' });
+    await student.getByText('Loading lesson…', { exact: true }).waitFor();
+    assert.equal(await student.getByRole('button', { name: 'Check answer' }).count(), 0);
+    assert.equal(await student.getByRole('button', { name: 'Create a lesson' }).isEnabled(), false);
+    resume();
+    await student.getByRole('heading', { name: 'Square a number' }).waitFor();
     const editor = student.getByLabel('Your code');
     assert.equal(await editor.inputValue(), 'task square(n):\n    give n');
     await student.getByRole('button', { name: 'Check answer' }).click();

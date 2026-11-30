@@ -14,16 +14,17 @@
       <a class="brand" href="../"><span aria-hidden="true">S</span> Sprout</a>
       <a class="section-name" href="./">Lessons</a>
       <a class="playground-link" href="../">Playground</a>
-      <button id="create" type="button">Create a lesson</button>
+      <button id="create" type="button" disabled>Create a lesson</button>
     </nav>
   </header>
   <main class="frame">
+    <p id="loading" role="status">Loading lesson…</p>
     <section id="invalid" hidden>
       <h1>Couldn’t open this lesson</h1>
       <p id="link-error" role="alert"></p>
       <a href="#double">Open the first lesson</a>
     </section>
-    <article id="lesson">
+    <article id="lesson" hidden>
       <div class="lesson-tools">
         <label for="lesson-picker">Lesson</label>
         <select id="lesson-picker"></select>

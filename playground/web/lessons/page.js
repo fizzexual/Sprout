@@ -47,6 +47,8 @@ function clearResult() {
 function openLesson() {
   endRun();
   author.close();
+  byId('loading').hidden = true;
+  byId('create').disabled = false;
   byId('manual-copy').hidden = true;
   byId('copy-status').textContent = '';
   try {
