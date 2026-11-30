@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Write Sprout code, check your answer, and create a lesson to share.">
+  <title>Lessons · Sprout</title>
+  <link rel="stylesheet" href="lessons.css">
+  <script type="module" src="page.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <nav class="frame" aria-label="Main navigation">
+      <a class="brand" href="../"><span aria-hidden="true">S</span> Sprout</a>
+      <a class="section-name" href="./">Lessons</a>
+      <a class="playground-link" href="../">Playground</a>
+      <button id="create" type="button">Create a lesson</button>
+    </nav>
+  </header>
+  <main class="frame">
+    <section id="invalid" hidden>
+      <h1>Couldn’t open this lesson</h1>
+      <p id="link-error" role="alert"></p>
+      <a href="#double">Open the first lesson</a>
+    </section>
+    <article id="lesson">
+      <div class="lesson-tools">
+        <label for="lesson-picker">Lesson</label>
+        <select id="lesson-picker"></select>
+        <button id="copy" type="button">Copy lesson link</button>
+        <span id="copy-status" role="status"></span>
+      </div>
+      <label id="manual-copy" hidden>Copy this link
+        <input id="share-url" type="text" readonly>
+      </label>
+      <h1 id="lesson-title">Double a number</h1>
+      <p id="prompt" class="prompt"></p>
+      <div class="workspace">
+        <section class="card answer">
+          <div class="card-head"><h2><label for="answer">Your code</label></h2><span class="file">answer.sprout</span></div>
+          <textarea id="answer" maxlength="32768" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          <div class="actions">
+            <button id="check" class="primary" type="button" title="Check answer (Ctrl or Command + Enter)">Check answer</button>
+            <button id="stop" type="button" hidden>Stop</button>
+            <label class="toggle"><input id="explain" type="checkbox"> Explain steps</label>
+          </div>
+        </section>
+        <section class="card checks">
+          <div class="card-head"><h2>Checks</h2></div>
+          <ul id="checks"></ul>
+          <p id="result" role="status"></p>
+        </section>
+      </div>
+      <details id="output-panel" hidden>
+        <summary>Interpreter output</summary>
+        <pre id="output"></pre>
+      </details>
+    </article>
+    <noscript>Enable JavaScript to run Sprout lessons in this browser.</noscript>
+  </main>
+
+  <dialog id="author" aria-labelledby="author-title">
+    <form id="author-form">
+      <div class="dialog-head">
+        <h2 id="author-title">Create a lesson</h2>
+        <button id="cancel" type="button">Close</button>
+      </div>
+      <p class="form-intro">Adapt this exercise, then preview the link your students will open.</p>
+      <label for="name-input">Lesson title</label>
+      <input id="name-input" type="text" required maxlength="100">
+      <label for="prompt-input">Instructions for students</label>
+      <textarea id="prompt-input" rows="2" required maxlength="1500"></textarea>
+      <label for="starter-input">Starter code</label>
+      <textarea id="starter-input" class="source" rows="3" maxlength="4000" spellcheck="false"></textarea>
+      <label for="checks-input">Checks</label>
+      <p id="checks-help" class="hint">Write one Sprout expression per line. Each should evaluate to yes for a correct answer.</p>
+      <textarea id="checks-input" class="source" rows="3" required aria-describedby="checks-help" spellcheck="false"></textarea>
+      <p id="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="primary" type="submit">Preview lesson</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

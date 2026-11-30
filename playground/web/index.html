@@ -37,6 +37,8 @@
   .toolbar{display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--panel);
     border-bottom:1px solid var(--bg);user-select:none}
   .toolbar .spacer{flex:1}
+  .lesson-link{color:var(--green);text-decoration:none;font-weight:600;padding:5px 8px;border-radius:6px}
+  .lesson-link:hover,.lesson-link:focus-visible{background:var(--hover)}
   .widget{display:inline-flex;align-items:center;gap:7px;padding:5px 8px;border-radius:7px;color:var(--ink)}
   .widget:hover{background:var(--hover)} .widget .chev{color:var(--dim)}
   .proj-badge{width:18px;height:18px;border-radius:5px;background:linear-gradient(135deg,#5fb865,#2f8f53);
@@ -147,6 +149,7 @@
     <button class="widget"><span class="proj-badge">🌱</span>Sprout<svg class="ico chev" viewBox="0 0 16 16" width="12" height="12"><path d="M4 6l4 4 4-4"/></svg></button>
     <button class="widget"><svg class="ico" viewBox="0 0 16 16" width="14" height="14"><path d="M5 3v7M5 10a2 2 0 100 0M11 6a2 2 0 100 0M11 6c0 3-6 1-6 4"/></svg>main<svg class="ico chev" viewBox="0 0 16 16" width="12" height="12"><path d="M4 6l4 4 4-4"/></svg></button>
     <div class="spacer"></div>
+    <a class="lesson-link" href="lessons/">Lessons</a>
     <button class="widget"><span style="color:var(--dim)">Current File</span><svg class="ico chev" viewBox="0 0 16 16" width="12" height="12"><path d="M4 6l4 4 4-4"/></svg></button>
     <button class="runbtn" id="runTop" title="Run (Ctrl+Enter)"><svg class="ico" viewBox="0 0 16 16"><path d="M4 3l9 5-9 5z"/></svg></button>
     <button class="iconbtn" title="Debug"><svg class="ico" viewBox="0 0 16 16"><path d="M5 6a3 3 0 016 0v3a3 3 0 01-6 0zM2 7h3M11 7h3M2 11h3M11 11h3M8 3v1"/></svg></button>

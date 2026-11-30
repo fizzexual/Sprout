@@ -16,6 +16,7 @@ Plain-English code, helpful errors, and zero dependencies. No Node, no VM, no ru
 
 <p align="center">
   <b><a href="https://fizzexual.github.io/Sprout/">▶ Try it in your browser</a></b> ·
+  <a href="https://fizzexual.github.io/Sprout/lessons/">Self-grading lessons</a> ·
   <a href="https://github.com/fizzexual/Sprout/releases">Download</a> ·
   <a href="wiki/getting-started.md">Get started</a> ·
   <a href="wiki/cheatsheet.md">Cheat sheet</a> ·

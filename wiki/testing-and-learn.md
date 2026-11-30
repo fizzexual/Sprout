@@ -15,6 +15,17 @@ They are completely separate: one *checks* your code, the other *explains* it.
 > sprout test yourfile.sprout
 > ```
 
+## Teach a browser lesson
+
+Open [Sprout Lessons](https://fizzexual.github.io/Sprout/lessons/) and choose an exercise.
+Students can edit the starter code, use **Check answer**, and select **Explain steps** to
+see how Sprout evaluates the code. Their work stays in that browser tab.
+
+To write an exercise, select **Create a lesson**. Enter the prompt, starter code, and one
+Sprout condition per line, such as `twice(4) == 8`. Select **Preview lesson** to try it,
+then **Copy lesson link**. The link contains the starter code and all checks. Anyone with
+the link can open the exercise or adapt it for their own class.
+
 ## On this page
 
 - [Part 1 — Built-in testing](#part-1--built-in-testing)
